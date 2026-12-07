@@ -25,6 +25,8 @@ exclude mypy.ini
 exclude .clang-format
 exclude .wiremock/*
 
+prune .claude
+prune .cursor
 prune ci
 prune benchmark
 prune test
