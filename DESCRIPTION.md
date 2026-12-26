@@ -8,6 +8,7 @@ Source code is also available at: https://github.com/snowflakedb/snowflake-conne
 
 # Release Notes
 - Upcoming release
+  - Fixed `executemany(..., num_statements=...)` duplicating a trailing semicolon. The previous `re.search(";/s*$")` check never matched because `/s` was treated literally rather than as whitespace (SNOW-3379021, #2854).
   - `import snowflake.connector` no longer imports pandas or pyarrow. `snowflake.connector.options.pandas` and `pyarrow` are imported on first use, so programs that never fetch pandas results start faster. For a pandas or pyarrow installation that is installed but cannot be imported, `installed_pandas` is now true, and first use raises `MissingDependencyError`.
   - Raised the conda recipe's minimum certifi requirement to 2026.10.18 so conda installs no longer accept bundles that still include the compromised eMudhra trust anchors (SNOW-4354085).
   - Changed large-result chunk download retry and failure logs. They record the batch id, attempt, error type, host and path, and S3 request ids when the response has them. They no longer include the exception text or a traceback (SNOW-4404156).
