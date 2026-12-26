@@ -142,7 +142,11 @@ class SnowflakeCursorBase(SnowflakeCursorBaseSync, abc.ABC, typing.Generic[Fetch
 
     async def __cancel_query(self, query) -> None:
         if self._sequence_counter >= 0 and not self.is_closed():
-            logger.debug("canceled. %s, request_id: %s", query, self._request_id)
+            logger.debug(
+                "canceled. %s, request_id: %s",
+                self._format_query_for_log_lazy(query),
+                self._request_id,
+            )
             async with self._lock_canceling:
                 await self._connection._cancel_query(query, self._request_id)
 
@@ -176,6 +180,8 @@ class SnowflakeCursorBase(SnowflakeCursorBaseSync, abc.ABC, typing.Generic[Fetch
         _is_put_get=None,
         _no_retry: bool = False,
         dataframe_ast: str | None = None,
+        _log_params: Any = None,
+        _log_query: str | None = None,
     ) -> dict[str, Any]:
         del self.messages[:]
 
@@ -234,7 +240,12 @@ class SnowflakeCursorBase(SnowflakeCursorBaseSync, abc.ABC, typing.Generic[Fetch
 
         logger.debug(f"Request id: {self._request_id}")
 
-        logger.debug("running query [%s]", self._format_query_for_log(query))
+        logger.debug("running query [%s]", self._format_query_for_log_lazy(query))
+        self._connection._log_query_at_info(
+            query if _log_query is None else _log_query,
+            _log_params,
+            log=logger,
+        )
         if _is_put_get is not None:
             # if told the query is PUT or GET, use the information
             self._is_file_transfer = _is_put_get
@@ -375,6 +386,10 @@ class SnowflakeCursorBase(SnowflakeCursorBaseSync, abc.ABC, typing.Generic[Fetch
             self,
             result_chunks,
             self._connection.client_prefetch_threads,
+            # SNOW-4109042: a DML reuses "total" for the rows the statement
+            # affected, which says nothing about the rows in its result set, so
+            # only a query's total is a promise worth holding the back-end to.
+            total_row_count=None if is_dml else data.get("total"),
         )
         self._rownumber = -1
         self._result_state = ResultState.VALID
@@ -555,6 +570,10 @@ class SnowflakeCursorBase(SnowflakeCursorBaseSync, abc.ABC, typing.Generic[Fetch
     ) -> Self | dict[str, Any] | None:
         if _exec_async:
             _no_results = True
+        info_query_text = self._info_query_text
+        info_log_params = self._info_log_params
+        self._info_query_text = None
+        self._info_log_params = None
         logger.debug("executing SQL/command")
         if self.is_closed():
             Error.errorhandler_wrapper(
@@ -574,7 +593,7 @@ class SnowflakeCursorBase(SnowflakeCursorBaseSync, abc.ABC, typing.Generic[Fetch
                 logger.warning("execute: no query is given to execute")
                 return None
 
-        logger.debug("query: [%s]", self._format_query_for_log(command))
+        logger.debug("query: [%s]", self._format_query_for_log_lazy(command))
 
         _statement_params = _statement_params or dict()
         # If we need to add another parameter, please consider introducing a dict for all extra params
@@ -627,7 +646,19 @@ class SnowflakeCursorBase(SnowflakeCursorBaseSync, abc.ABC, typing.Generic[Fetch
             )
             query = query1
 
-        ret = await self._execute_helper(query, **kwargs)
+        if self._connection.log_query_parameters:
+            query_for_info = query
+        else:
+            query_for_info = command if info_query_text is None else info_query_text
+        log_params = kwargs.get("binding_params", params)
+        if log_params is None:
+            log_params = info_log_params
+        ret = await self._execute_helper(
+            query,
+            _log_params=log_params,
+            _log_query=query_for_info,
+            **kwargs,
+        )
         self._sfqid = (
             ret["data"]["queryId"]
             if "data" in ret and "queryId" in ret["data"]
@@ -783,8 +814,10 @@ class SnowflakeCursorBase(SnowflakeCursorBaseSync, abc.ABC, typing.Generic[Fetch
                     values.append(
                         fmt % self._connection._process_params_pyformat(param, self)
                     )
-                command = command.replace(fmt, ",".join(values), 1)
-                await self.execute(command, **kwargs)
+                inlined = command.replace(fmt, ",".join(values), 1)
+                self._info_query_text = command
+                self._info_log_params = seqparams
+                await self.execute(inlined, **kwargs)
                 return self
             else:
                 logger.debug("bulk insert")
@@ -841,12 +874,15 @@ class SnowflakeCursorBase(SnowflakeCursorBaseSync, abc.ABC, typing.Generic[Fetch
             if self._connection.is_pyformat and not kwargs.get(
                 "_force_qmark_paramstyle", False
             ):
+                placeholder = command * len(seqparams)
                 processed_queries = [
                     await self._preprocess_pyformat_query(command, params)
                     for params in seqparams
                 ]
                 query = "".join(processed_queries)
                 params = None
+                self._info_query_text = placeholder
+                self._info_log_params = seqparams
             else:
                 query = command * len(seqparams)
                 params = [param for parameters in seqparams for param in parameters]
@@ -918,24 +954,25 @@ class SnowflakeCursorBase(SnowflakeCursorBaseSync, abc.ABC, typing.Generic[Fetch
         if self._result is None and self._result_set is not None:
             self._result: ResultSetIterator = await self._result_set._create_iter()
             self._result_state = ResultState.VALID
-        try:
-            if self._result is None:
-                raise TypeError("'NoneType' object is not an iterator")
-            _next = await self._result.get_next()
-            if isinstance(_next, Exception):
-                Error.errorhandler_wrapper_from_ready_exception(
-                    self._connection,
-                    self,
-                    _next,
-                )
-            if _next is not None:
-                self._rownumber += 1
-            return _next
-        except TypeError as err:
+        if self._result is None:
+            # SNOW-4109042: a missing result iterator is the only reason to report
+            # end-of-results here -- a cursor that was reset has no rows left to
+            # hand out. Errors raised while iterating a real result set must reach
+            # the caller instead of looking like a result set that ran out.
             if self._result_state == ResultState.DEFAULT:
-                raise err
-            else:
-                return None
+                raise TypeError("'NoneType' object is not an iterator")
+            return None
+
+        _next = await self._result.get_next()
+        if isinstance(_next, Exception):
+            Error.errorhandler_wrapper_from_ready_exception(
+                self._connection,
+                self,
+                _next,
+            )
+        if _next is not None:
+            self._rownumber += 1
+        return _next
 
     async def fetchmany(self, size: int | None = None) -> list[FetchRow]:
         """Fetches the number of specified rows."""

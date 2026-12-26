@@ -1,8 +1,11 @@
 #!/usr/bin/env python
 from __future__ import annotations
 
+import os
+import ssl
 from collections import defaultdict
 from enum import Enum, auto, unique
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Callable, DefaultDict, NamedTuple
 
 from .options import pyarrow as pa
@@ -34,8 +37,25 @@ DBAPI_TYPE_TIMESTAMP = 3
 
 _DEFAULT_HOSTNAME_TLD = "com"
 _CHINA_HOSTNAME_TLD = "cn"
+_GOV_HOSTNAME_TLD = "mil"
 _TOP_LEVEL_DOMAIN_REGEX = r"\.[a-zA-Z]{1,63}$"
 _SNOWFLAKE_HOST_SUFFIX_REGEX = r"snowflakecomputing(\.[a-zA-Z]{1,63}){1,2}$"
+# Recognized Snowflake host suffixes, used whenever a host is about to be turned
+# into the authority of a URL the connector builds itself (WORKLOAD_IDENTITY
+# attestation, OCSP cache-URL derivation). Unlike _SNOWFLAKE_HOST_SUFFIX_REGEX
+# (used for request tracing), matching against these suffixes is done on a label
+# boundary (the candidate host must equal a suffix or end in f".{suffix}"), and
+# the suffixes pin the TLD to the connector's supported Snowflake TLDs. Matching
+# is anchored to a label boundary at the end of the host, so only the listed
+# suffixes and their subdomains are recognized.
+# Allowed: snowflakecomputing.com, snowflakecomputing.cn, snowflakecomputing.mil
+# (BCAP/DoD), <subdomain>.snowflakecomputing.com (incl. privatelink), etc.
+# Matching helpers live in _host_util so every subsystem shares one rule.
+_SNOWFLAKE_ALLOWED_HOST_SUFFIXES = (
+    f"snowflakecomputing.{_DEFAULT_HOSTNAME_TLD}",
+    f"snowflakecomputing.{_CHINA_HOSTNAME_TLD}",
+    f"snowflakecomputing.{_GOV_HOSTNAME_TLD}",
+)
 
 _PARAM_USE_SCOPED_TEMP_FOR_PANDAS_TOOLS = "ENABLE_FIX_1375538"
 
@@ -364,12 +384,17 @@ class OCSPMode(Enum):
 
     OCSP mode descriptions:
         FAIL_CLOSED: If the client or driver does not receive a valid OCSP CA response for any reason,
-            the connection fails.
+            the connection fails. Selected by setting ocsp_fail_open=False when disable is not true.
         FAIL_OPEN: A response indicating a revoked certificate results in a failed connection. A response with any
             other certificate errors or statuses allows the connection to occur, but denotes the message in the logs
-            at the WARNING level with the relevant details in JSON format.
+            at the WARNING level with the relevant details in JSON format. Selected by setting ocsp_fail_open=True
+            when disable is not true. disable_ocsp_checks=True (or insecure_mode=True) always
+            turns OCSP off, including when ocsp_fail_open is set. ocsp_fail_open=None
+            (the stored default) and disable_ocsp_checks=False / insecure_mode=False
+            are not an opt-in.
         INSECURE (deprecated): The connection will occur anyway.
         DISABLE_OCSP_CHECKS: The OCSP check will not happen. If the certificate is valid then connection will occur.
+            This is the default unless the user opts into OCSP.
     """
 
     FAIL_CLOSED = "FAIL_CLOSED"
@@ -430,7 +455,13 @@ S3_MIN_PART_SIZE = 5 * 1024**2
 S3_MAX_PARTS = 10000
 
 S3_CHUNK_SIZE = 8388608  # boto3 default
-AZURE_CHUNK_SIZE = 4 * megabyte
+
+# Azure Block Blob multipart upload limits
+# https://learn.microsoft.com/en-us/rest/api/storageservices/understanding-block-blobs--append-blobs--and-page-blobs
+AZURE_CHUNK_SIZE = 8 * megabyte  # kept consistent with S3_DEFAULT_CHUNK_SIZE
+AZURE_MAX_BLOCKS = 50000
+AZURE_MAX_BLOCK_SIZE = 4000 * megabyte
+AZURE_MAX_OBJECT_SIZE = AZURE_MAX_BLOCKS * AZURE_MAX_BLOCK_SIZE
 
 # https://requests.readthedocs.io/en/latest/user/advanced/#timeouts
 REQUEST_CONNECTION_TIMEOUT = 10
@@ -443,9 +474,122 @@ ENV_VAR_PARTNER = "SF_PARTNER"
 ENV_VAR_TEST_MODE = "SNOWFLAKE_TEST_MODE"
 ENV_VAR_DISABLE_PLATFORM_DETECTION = "SNOWFLAKE_DISABLE_PLATFORM_DETECTION"
 ENV_VAR_ENABLE_CUSTOM_REVOCATION_ERRORS = "SNOWFLAKE_ENABLE_CUSTOM_REVOCATION_ERRORS"
+ENV_VAR_MIN_TLS_VERSION = "SNOWFLAKE_MIN_TLS_VERSION"
+ENV_VAR_TLS_CIPHERS = "SNOWFLAKE_TLS_CIPHERS"
 
 # Boolean positive values (lowercased) for environment variable checks
 ENV_VAR_BOOL_POSITIVE_VALUES_LOWERCASED = ["true"]
+
+# Floor applied when ENV_VAR_MIN_TLS_VERSION is unset. Matches urllib3's own
+# default (create_urllib3_context), so leaving the variable unset preserves the
+# connector's historical behavior exactly.
+DEFAULT_MIN_TLS_VERSION: ssl.TLSVersion = ssl.TLSVersion.TLSv1_2
+
+# Accepted spellings, matched case-insensitively after trimming. Deliberately the
+# same set the Go and JDBC drivers accept, so one value can be documented and
+# deployed across drivers unchanged.
+_MIN_TLS_VERSION_VALUES: dict[str, ssl.TLSVersion] = {
+    "1.2": ssl.TLSVersion.TLSv1_2,
+    "tlsv1.2": ssl.TLSVersion.TLSv1_2,
+    "1.3": ssl.TLSVersion.TLSv1_3,
+    "tlsv1.3": ssl.TLSVersion.TLSv1_3,
+}
+
+
+@lru_cache(maxsize=None)
+def _parse_min_tls_version(raw: str) -> ssl.TLSVersion:
+    """Parse a minimum-TLS-version string into an ``ssl.TLSVersion``.
+
+    Accepts ``1.2``, ``1.3``, ``TLSv1.2`` and ``TLSv1.3``, case-insensitively and
+    ignoring surrounding whitespace.
+
+    Raises:
+        ValueError: if the value is not a recognized TLS version. A minimum TLS
+            version is a security control, so an unrecognized value fails loudly
+            rather than silently falling back to a weaker floor.
+
+    Cached per distinct input string so that repeated handshakes don't re-parse.
+    """
+    parsed = _MIN_TLS_VERSION_VALUES.get(raw.strip().lower())
+    if parsed is None:
+        raise ValueError(
+            f"Invalid {ENV_VAR_MIN_TLS_VERSION} value {raw!r}. "
+            f"Supported values: {', '.join(sorted(_MIN_TLS_VERSION_VALUES))}."
+        )
+    return parsed
+
+
+def get_min_tls_version() -> ssl.TLSVersion:
+    """Return the process-wide minimum TLS version.
+
+    Read from ENV_VAR_MIN_TLS_VERSION on every call (so the value is not frozen
+    at import time), falling back to DEFAULT_MIN_TLS_VERSION when unset or empty.
+    """
+    raw = os.environ.get(ENV_VAR_MIN_TLS_VERSION, "").strip()
+    if not raw:
+        return DEFAULT_MIN_TLS_VERSION
+    return _parse_min_tls_version(raw)
+
+
+class TlsCipherPolicy(NamedTuple):
+    """Cipher names from ENV_VAR_TLS_CIPHERS, split by the protocol they apply to.
+
+    OpenSSL configures the two protocol generations through separate calls that do
+    not overlap: ``SSL_CTX_set_cipher_list`` governs TLS 1.2 and below, while TLS
+    1.3 suites are only reachable through ``SSL_CTX_set_ciphersuites``. Either side
+    may be empty, meaning "leave OpenSSL's defaults for that protocol alone".
+    """
+
+    tls12: str | None
+    """Colon-separated OpenSSL cipher list for TLS 1.2 and below."""
+    tls13: str | None
+    """Colon-separated TLS 1.3 suite names."""
+
+
+@lru_cache(maxsize=None)
+def _parse_tls_ciphers(raw: str) -> TlsCipherPolicy:
+    """Split a colon-separated cipher list into its TLS 1.2 and TLS 1.3 halves.
+
+    Routing is by name shape: every TLS 1.3 suite name begins with ``TLS_``
+    (``TLS_AES_256_GCM_SHA384``) and no OpenSSL cipher-list name does
+    (``ECDHE-RSA-AES256-GCM-SHA384``), so the two are unambiguous.
+
+    Names are passed to OpenSSL as given -- it owns the vocabulary and rejects
+    anything it does not recognize, so an IANA-style spelling of a TLS 1.2 cipher
+    fails loudly rather than being silently dropped.
+
+    Raises:
+        ValueError: if the value contains no cipher names at all.
+
+    Cached per distinct input string so that repeated handshakes don't re-parse.
+    """
+    names = [name.strip() for name in raw.split(":") if name.strip()]
+    if not names:
+        raise ValueError(
+            f"Invalid {ENV_VAR_TLS_CIPHERS} value {raw!r}: no cipher names found. "
+            f"Expected a colon-separated list, e.g. "
+            f"'TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256'."
+        )
+
+    tls13 = [name for name in names if name.startswith("TLS_")]
+    tls12 = [name for name in names if not name.startswith("TLS_")]
+    return TlsCipherPolicy(
+        tls12=":".join(tls12) if tls12 else None,
+        tls13=":".join(tls13) if tls13 else None,
+    )
+
+
+def get_tls_ciphers() -> TlsCipherPolicy | None:
+    """Return the process-wide cipher policy, or ``None`` when unconfigured.
+
+    Read from ENV_VAR_TLS_CIPHERS on every call, so the value is not frozen at
+    import time. ``None`` means OpenSSL's defaults apply unchanged.
+    """
+    raw = os.environ.get(ENV_VAR_TLS_CIPHERS, "").strip()
+    if not raw:
+        return None
+    return _parse_tls_ciphers(raw)
+
 
 _DOMAIN_NAME_MAP = {_DEFAULT_HOSTNAME_TLD: "GLOBAL", _CHINA_HOSTNAME_TLD: "CHINA"}
 

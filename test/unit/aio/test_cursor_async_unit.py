@@ -134,7 +134,6 @@ async def test_executemany_with_num_statements_does_not_duplicate_trailing_semic
 
 # The _upload/_download/_upload_stream/_download_stream are newly introduced
 # and therefore should not be tested in old drivers.
-@pytest.mark.skipolddriver
 class TestUploadDownloadMethods(IsolatedAsyncioTestCase):
     """Test the _upload/_download/_upload_stream/_download_stream methods."""
 

@@ -66,6 +66,7 @@ class AuthByOauthCode(AuthByOAuthBase):
         enable_single_use_refresh_tokens: bool = False,
         connection: SnowflakeConnection | None = None,
         uri: str | None = None,
+        role: str = "",
         **kwargs,
     ) -> None:
         authentication_url, redirect_uri = self._validate_oauth_code_uris(
@@ -92,6 +93,11 @@ class AuthByOauthCode(AuthByOAuthBase):
             scope=scope,
             token_cache=token_cache,
             refresh_token_enabled=refresh_token_enabled,
+            is_snowflake_as_idp=self._is_snowflake_as_idp(
+                authentication_url, token_request_url, host
+            ),
+            snowflake_host=host,
+            role=role,
             **kwargs,
         )
         self._application = application
@@ -419,9 +425,18 @@ You can close this window now and go back where you started from.
     def _is_snowflake_as_idp(
         authentication_url: str, token_request_url: str, host: str
     ) -> bool:
-        return (authentication_url == "" or host in authentication_url) and (
-            token_request_url == "" or host in token_request_url
-        )
+        # Compare parsed URL hostnames (not substring) so that URLs like
+        # "https://<host>.attacker.example/..." are not treated as Snowflake.
+        def _matches_host(url: str) -> bool:
+            if url == "":
+                return True
+            try:
+                parsed_host = urllib.parse.urlparse(url).hostname
+            except ValueError:
+                return False
+            return parsed_host is not None and parsed_host == host.lower()
+
+        return _matches_host(authentication_url) and _matches_host(token_request_url)
 
     def _eligible_for_default_client_credentials(
         self,

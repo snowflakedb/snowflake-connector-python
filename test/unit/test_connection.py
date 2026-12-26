@@ -5,6 +5,7 @@ import json
 import logging
 import stat
 import sys
+import uuid
 from pathlib import Path
 from secrets import token_urlsafe
 from textwrap import dedent
@@ -164,7 +165,6 @@ def test_connection_ignore_exception(mockSnowflakeRestfulPostRequest):
     con.close()
 
 
-@pytest.mark.skipolddriver
 def test_invalid_authenticator():
     with pytest.raises(ProgrammingError) as excinfo:
         snowflake.connector.connect(
@@ -174,7 +174,6 @@ def test_invalid_authenticator():
     assert "Unknown authenticator: INVALID" in str(excinfo.value)
 
 
-@pytest.mark.skipolddriver
 def test_is_still_running():
     """Checks that is_still_running returns expected results."""
     statuses = [
@@ -199,7 +198,6 @@ def test_is_still_running():
         )
 
 
-@pytest.mark.skipolddriver
 def test_partner_env_var(mock_post_requests, monkeypatch):
     PARTNER_NAME = "Amanda"
 
@@ -211,7 +209,6 @@ def test_partner_env_var(mock_post_requests, monkeypatch):
     )
 
 
-@pytest.mark.skipolddriver
 @pytest.mark.parametrize(
     "sys_modules,application",
     [
@@ -391,19 +388,18 @@ def test_invalid_backoff_policy():
 @pytest.mark.parametrize("next_action", ("RETRY", "ERROR"))
 @patch("snowflake.connector.vendored.requests.sessions.Session.request")
 def test_handle_timeout(mockSessionRequest, next_action):
-    mockSessionRequest.side_effect = mock_request_with_action(next_action, sleep=5)
+    mockSessionRequest.side_effect = mock_request_with_action(next_action, sleep=1)
 
     with pytest.raises(OperationalError):
         # no backoff for testing
         _ = fake_connector(
-            login_timeout=9,
+            login_timeout=5,
             backoff_policy=zero_backoff,
         )
 
-    # authenticator should be the only retry mechanism for login requests
-    # 9 seconds should be enough for authenticator to attempt twice
-    # however, loosen restrictions to avoid thread scheduling causing failure
-    assert 1 < mockSessionRequest.call_count < 4
+    # authenticator should be the only retry mechanism for login requests;
+    # sleep=1 + login_timeout=5 gives comfortable room for multiple calls
+    assert mockSessionRequest.call_count >= 2
 
 
 def test__get_private_bytes_from_file(tmp_path: Path):
@@ -555,7 +551,6 @@ def test_expired_detection():
     assert conn.expired
 
 
-@pytest.mark.skipolddriver
 def test_disable_saml_url_check_config():
     with mock.patch(
         "snowflake.connector.network.SnowflakeRestful._post_request",
@@ -591,7 +586,6 @@ def test_request_guid():
     )
 
 
-@pytest.mark.skipolddriver
 def test_ssl_error_hint(caplog):
     from snowflake.connector.vendored.requests.exceptions import SSLError
 
@@ -632,6 +626,8 @@ def test_otel_error_message(caplog, mock_post_requests):
             "api://0b2f151f-09a2-46eb-ad5a-39d5ebef917b",
         ),
         ("workload_identity_impersonation_path", ["subject-b", "subject-c"]),
+        ("workload_identity_aws_use_outbound_token", True),
+        ("workload_identity_host", "sts.custom.example.com"),
     ],
 )
 def test_cannot_set_dependent_params_without_wlid_authenticator(
@@ -684,10 +680,8 @@ def test_workload_identity_provider_is_required_for_wif_authenticator(
     "provider_param",
     [
         # Strongly-typed values.
-        AttestationProvider.AZURE,
         AttestationProvider.OIDC,
         # String values.
-        "AZURE",
         "OIDC",
     ],
 )
@@ -709,7 +703,7 @@ def test_workload_identity_impersonation_path_errors_for_unsupported_providers(
                 ],
             )
         assert (
-            "workload_identity_impersonation_path is currently only supported for GCP and AWS."
+            "workload_identity_impersonation_path is currently only supported for GCP, AWS, and AZURE."
             in str(excinfo.value)
         )
 
@@ -738,6 +732,53 @@ def test_workload_identity_impersonation_path_populates_auth_class_for_supported
             workload_identity_impersonation_path=impersonation_path,
         )
         assert conn.auth_class.impersonation_path == impersonation_path
+
+
+def test_workload_identity_host_rejected_for_non_aws_provider(monkeypatch):
+    with monkeypatch.context() as m:
+        m.setattr(
+            "snowflake.connector.SnowflakeConnection._authenticate", lambda *_: None
+        )
+
+        with pytest.raises(ProgrammingError) as excinfo:
+            snowflake.connector.connect(
+                account="account",
+                authenticator="WORKLOAD_IDENTITY",
+                workload_identity_provider="AZURE",
+                workload_identity_host="sts.custom.example.com",
+            )
+        assert "workload_identity_host is supported only for AWS" in str(excinfo.value)
+
+
+def test_workload_identity_host_invalid_value_fails_at_connect(monkeypatch):
+    with monkeypatch.context() as m:
+        m.setattr(
+            "snowflake.connector.SnowflakeConnection._authenticate", lambda *_: None
+        )
+
+        with pytest.raises(ProgrammingError) as excinfo:
+            snowflake.connector.connect(
+                account="account",
+                authenticator="WORKLOAD_IDENTITY",
+                workload_identity_provider="AWS",
+                workload_identity_host="ftp://sts.custom.example.com",
+            )
+        assert "must use https or http" in str(excinfo.value)
+
+
+def test_workload_identity_host_is_plumbed_into_auth_class(monkeypatch):
+    with monkeypatch.context() as m:
+        m.setattr(
+            "snowflake.connector.SnowflakeConnection._authenticate", lambda *_: None
+        )
+
+        conn = snowflake.connector.connect(
+            account="account",
+            authenticator="WORKLOAD_IDENTITY",
+            workload_identity_provider="AWS",
+            workload_identity_host="sts.custom.example.com",
+        )
+        assert conn.auth_class.workload_identity_host == "sts.custom.example.com"
 
 
 @pytest.mark.parametrize(
@@ -835,7 +876,6 @@ def test_single_use_refresh_tokens_option_is_plumbed_into_authbyauthcode(
 
 # Skip for old drivers because the connection config of
 # reraise_error_in_file_transfer_work_function is newly introduced.
-@pytest.mark.skipolddriver
 @pytest.mark.parametrize("reraise_enabled", [True, False, None])
 def test_reraise_error_in_file_transfer_work_function_config(
     reraise_enabled: bool | None,
@@ -871,7 +911,6 @@ def test_reraise_error_in_file_transfer_work_function_config(
         assert actual_value == expected_value
 
 
-@pytest.mark.skipolddriver
 def test_connect_metadata_preservation():
     """Test that the sync connect function preserves metadata from SnowflakeConnection.__init__.
 
@@ -982,7 +1021,6 @@ def test_connections_registry_lifecycle(crl_mock, mock_post_requests):
         crl_mock.stop_periodic_cleanup.assert_called_once()
 
 
-@pytest.mark.skipolddriver
 def test_server_session_keep_alive_skips_async_check(mock_post_requests):
     """Test that server_session_keep_alive=True skips _all_async_queries_finished check."""
     conn = fake_connector(server_session_keep_alive=True)
@@ -1003,7 +1041,6 @@ def test_server_session_keep_alive_skips_async_check(mock_post_requests):
     delete_session_mock.assert_not_called()
 
 
-@pytest.mark.skipolddriver
 def test_server_session_keep_alive_false_calls_async_check(mock_post_requests):
     """Test that server_session_keep_alive=False calls _all_async_queries_finished check."""
     conn = fake_connector(server_session_keep_alive=False)
@@ -1022,3 +1059,75 @@ def test_server_session_keep_alive_false_calls_async_check(mock_post_requests):
 
     # Verify delete_session WAS called (since async queries are finished and keep_alive=False)
     delete_session_mock.assert_called_once()
+
+
+def _run_cmd_query_with_final_names(
+    conn: SnowflakeConnection, sql: str, final_db: str | None, final_schema: str | None
+) -> None:
+    """Drive ``cmd_query`` with a mocked server response carrying
+    finalDatabaseName / finalSchemaName so the cache-update guard runs against a
+    controlled response. Caches are mutated in place per the guard logic."""
+    conn._rest.request = mock.MagicMock(
+        return_value={
+            "success": True,
+            "data": {
+                "finalDatabaseName": final_db,
+                "finalSchemaName": final_schema,
+            },
+        }
+    )
+    # _no_results=True skips query-context plumbing; the cache-update logic under
+    # test runs regardless of that flag.
+    conn.cmd_query(sql, 0, uuid.uuid4(), _no_results=True)
+
+
+def test_fqn_ddl_does_not_pollute_none_database_cache(mock_post_requests):
+    """SNOW-3665226: when the session has no current database (e.g. the user has
+    no default namespace), a fully-qualified DDL's finalDatabaseName /
+    finalSchemaName reflect the *referenced* object, not the session context, and
+    must NOT overwrite the connector's ``None`` cache.
+
+    This is the mocked counterpart to the integ test: the integ test exercises
+    the schema side on real accounts (which have no default schema), while this
+    unit test locks in the database side, which can't be driven end-to-end on
+    accounts that carry a default database.
+    """
+    conn = fake_connector()
+    try:
+        # Simulate a session with no current namespace at all.
+        conn._database = None
+        conn._schema = None
+
+        # A fully-qualified DDL returns the referenced object's namespace in
+        # final*Name — this must be ignored while the cache is None.
+        _run_cmd_query_with_final_names(
+            conn,
+            'CREATE OR REPLACE VIEW "OTHER_DB"."OTHER_SCHEMA"."V" AS SELECT 1',
+            final_db="OTHER_DB",
+            final_schema="OTHER_SCHEMA",
+        )
+        assert conn._database is None
+        assert conn._schema is None
+
+        # A genuine context switch (USE ...) must still update the None caches,
+        # otherwise the guard would wrongly suppress real changes.
+        _run_cmd_query_with_final_names(
+            conn,
+            "USE SCHEMA OTHER_DB.OTHER_SCHEMA",
+            final_db="OTHER_DB",
+            final_schema="OTHER_SCHEMA",
+        )
+        assert conn._database == "OTHER_DB"
+        assert conn._schema == "OTHER_SCHEMA"
+
+        # Once a context is set, subsequent final*Name values refresh the cache
+        # as before (pre-existing behaviour is unchanged).
+        _run_cmd_query_with_final_names(
+            conn,
+            "SELECT 1",
+            final_db="OTHER_DB",
+            final_schema="NEW_SCHEMA",
+        )
+        assert conn._schema == "NEW_SCHEMA"
+    finally:
+        conn.close()

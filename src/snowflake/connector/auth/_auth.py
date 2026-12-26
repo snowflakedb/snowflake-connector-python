@@ -51,8 +51,10 @@ from ..errors import (
 from ..network import (
     ACCEPT_TYPE_APPLICATION_SNOWFLAKE,
     CONTENT_TYPE_APPLICATION_JSON,
+    CREDENTIAL_REJECTION_GS_CODES,
     ID_TOKEN_INVALID_LOGIN_REQUEST_GS_CODE,
     OAUTH_ACCESS_TOKEN_EXPIRED_GS_CODE,
+    OAUTH_ACCESS_TOKEN_INVALID_GS_CODE,
     PYTHON_CONNECTOR_USER_AGENT,
     ReauthenticationRequest,
 )
@@ -61,12 +63,15 @@ from ..platform_detection import detect_platforms
 from ..session_manager import BaseHttpConfig, HttpConfig
 from ..session_manager import SessionManager as SyncSessionManager
 from ..session_manager import SessionManagerFactory
-from ..sqlstate import SQLSTATE_CONNECTION_WAS_NOT_ESTABLISHED
+from ..sqlstate import (
+    SQLSTATE_AUTHORIZATION_FAILURE,
+    SQLSTATE_CONNECTION_WAS_NOT_ESTABLISHED,
+)
 from ..token_cache import TokenCache, TokenKey, TokenType
 from ..util_text import expand_tilde
 from ..version import VERSION
+from ._oauth_base import AuthByOAuthBase
 from .no_auth import AuthNoAuth
-from .oauth import AuthByOAuth
 
 if TYPE_CHECKING:
     from . import AuthByPlugin
@@ -410,7 +415,11 @@ class Auth:
                 # raise an exception for reauth without id_token
                 self._rest.id_token = None
                 self._delete_temporary_credential(
-                    self._rest._host, user, TokenType.ID_TOKEN
+                    TokenKey(
+                        token_type=TokenType.ID_TOKEN,
+                        snowflake=self._rest._host,
+                        username=user,
+                    )
                 )
                 raise ReauthenticationRequest(
                     ProgrammingError(
@@ -419,11 +428,24 @@ class Auth:
                         sqlstate=SQLSTATE_CONNECTION_WAS_NOT_ESTABLISHED,
                     )
                 )
-            elif (errno == OAUTH_ACCESS_TOKEN_EXPIRED_GS_CODE) and (
-                # SNOW-2329031: OAuth v1.0 does not support token renewal,
-                # for backward compatibility, we do not raise an exception here
-                not isinstance(auth_instance, AuthByOAuth)
-            ):
+            elif (
+                errno
+                in (
+                    OAUTH_ACCESS_TOKEN_EXPIRED_GS_CODE,
+                    OAUTH_ACCESS_TOKEN_INVALID_GS_CODE,
+                )
+            ) and isinstance(auth_instance, AuthByOAuthBase):
+                # A presented OAuth access token was rejected as expired (390318)
+                # or invalid (390303) - both are OAuth-scoped codes in GS.
+                # Reauthenticate (via refresh token or interactive) instead of
+                # hard-failing; reauthenticate() also evicts the stale token from
+                # the cache on terminal failure so it is not replayed.
+                #
+                # The guard is a positive isinstance(AuthByOAuthBase): only OAuth
+                # v2 authenticators (authorization-code, client-credentials) can
+                # renew a token. This excludes OAuth v1.0 (AuthByOAuth), whose
+                # user-supplied token cannot be renewed (SNOW-2329031), and keeps
+                # any non-OAuth authenticator out of the reauth retry.
                 raise ReauthenticationRequest(
                     ProgrammingError(
                         msg=ret["message"],
@@ -446,7 +468,11 @@ class Auth:
 
             if isinstance(auth_instance, AuthByUsrPwdMfa):
                 self._delete_temporary_credential(
-                    self._rest._host, user, TokenType.MFA_TOKEN
+                    TokenKey(
+                        token_type=TokenType.MFA_TOKEN,
+                        snowflake=self._rest._host,
+                        username=user,
+                    )
                 )
             Error.errorhandler_wrapper(
                 self._rest._connection,
@@ -460,8 +486,12 @@ class Auth:
                         port=self._rest._port,
                         message=ret["message"],
                     ),
-                    "errno": ER_FAILED_TO_CONNECT_TO_DB,
-                    "sqlstate": SQLSTATE_CONNECTION_WAS_NOT_ESTABLISHED,
+                    "errno": int(errno),
+                    "sqlstate": (
+                        SQLSTATE_AUTHORIZATION_FAILURE
+                        if str(errno) in CREDENTIAL_REJECTION_GS_CODES
+                        else SQLSTATE_CONNECTION_WAS_NOT_ESTABLISHED
+                    ),
                 },
             )
         else:
@@ -514,7 +544,7 @@ class Auth:
                 mfa_token=ret["data"].get("mfaToken"),
             )
             self.write_temporary_credentials(
-                self._rest._host, user, session_parameters, ret
+                self._rest._host, user, session_parameters, ret, role=role or ""
             )
             if ret["data"] and "sessionId" in ret["data"]:
                 self._rest._connection._session_id = ret["data"].get("sessionId")
@@ -531,19 +561,15 @@ class Auth:
             self._rest._connection._update_parameters(session_parameters)
             return session_parameters
 
-    def _read_temporary_credential(
-        self,
-        host: str,
-        user: str,
-        cred_type: TokenType,
-    ) -> str | None:
-        return self.get_token_cache().retrieve(TokenKey(host, user, cred_type))
+    def _read_temporary_credential(self, key: TokenKey) -> str | None:
+        return self.get_token_cache().retrieve(key)
 
     def read_temporary_credentials(
         self,
         host: str,
         user: str,
         session_parameters: dict[str, Any],
+        role: str = "",
     ) -> None:
         """Attempt to load cached credentials to skip interactive authentication.
 
@@ -557,31 +583,29 @@ class Auth:
         """
         if session_parameters.get(PARAMETER_CLIENT_STORE_TEMPORARY_CREDENTIAL, False):
             self._rest.id_token = self._read_temporary_credential(
-                host,
-                user,
-                TokenType.ID_TOKEN,
+                TokenKey(
+                    token_type=TokenType.ID_TOKEN,
+                    snowflake=host,
+                    username=user,
+                )
             )
 
         if session_parameters.get(PARAMETER_CLIENT_REQUEST_MFA_TOKEN, False):
             self._rest.mfa_token = self._read_temporary_credential(
-                host,
-                user,
-                TokenType.MFA_TOKEN,
+                TokenKey(
+                    token_type=TokenType.MFA_TOKEN,
+                    snowflake=host,
+                    username=user,
+                )
             )
 
-    def _write_temporary_credential(
-        self,
-        host: str,
-        user: str,
-        cred_type: TokenType,
-        cred: str | None,
-    ) -> None:
+    def _write_temporary_credential(self, key: TokenKey, cred: str | None) -> None:
         if not cred:
             logger.debug(
                 "no credential is given when try to store temporary credential"
             )
             return
-        self.get_token_cache().store(TokenKey(host, user, cred_type), cred)
+        self.get_token_cache().store(key, cred)
 
     def write_temporary_credentials(
         self,
@@ -589,6 +613,7 @@ class Auth:
         user: str,
         session_parameters: dict[str, Any],
         response: dict[str, Any],
+        role: str = "",
     ) -> None:
         """Cache credentials received from successful authentication for future use.
 
@@ -604,18 +629,26 @@ class Auth:
             )
         ):
             self._write_temporary_credential(
-                host, user, TokenType.ID_TOKEN, response["data"].get("idToken")
+                TokenKey(
+                    token_type=TokenType.ID_TOKEN,
+                    snowflake=host,
+                    username=user,
+                ),
+                response["data"].get("idToken"),
             )
 
         if session_parameters.get(PARAMETER_CLIENT_REQUEST_MFA_TOKEN, False):
             self._write_temporary_credential(
-                host, user, TokenType.MFA_TOKEN, response["data"].get("mfaToken")
+                TokenKey(
+                    token_type=TokenType.MFA_TOKEN,
+                    snowflake=host,
+                    username=user,
+                ),
+                response["data"].get("mfaToken"),
             )
 
-    def _delete_temporary_credential(
-        self, host: str, user: str, cred_type: TokenType
-    ) -> None:
-        self.get_token_cache().remove(TokenKey(host, user, cred_type))
+    def _delete_temporary_credential(self, key: TokenKey) -> None:
+        self.get_token_cache().remove(key)
 
     def get_token_cache(self) -> TokenCache:
         if self._token_cache is None:

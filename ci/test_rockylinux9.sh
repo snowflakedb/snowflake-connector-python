@@ -2,12 +2,12 @@
 #
 # Test Snowflake Connector in Rocky Linux 9
 # NOTES:
-#   - Versions to be tested should be passed in as the first argument, e.g: "3.9 3.11". If omitted 3.9 + 3.11 + 3.12 will be assumed.
+#   - Versions to be tested should be passed in as the first argument, e.g: "3.11 3.12". If omitted 3.11 + 3.12 will be assumed.
 #   - This script assumes that ../dist has the wheel(s) built for all versions to be tested
 #   - This is the script that test_rockylinux9_docker.sh runs inside of the docker container
 
 
-PYTHON_VERSIONS="${1:-3.9 3.11 3.12}"
+PYTHON_VERSIONS="${1:-3.11 3.12}"
 THIS_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 CONNECTOR_DIR="$( dirname "${THIS_DIR}")"
 
@@ -41,38 +41,38 @@ else
 fi
 
 # Fetch wiremock
-curl https://repo1.maven.org/maven2/org/wiremock/wiremock-standalone/3.11.0/wiremock-standalone-3.11.0.jar --output ${CONNECTOR_DIR}/.wiremock/wiremock-standalone.jar
+WIREMOCK_VERSION=3.11.0
+if [[ -n "$JENKINS_HOME" && "$JENKINS_HOME" != "false" ]]; then
+    WIREMOCK_BASE_URL=https://artifactory.ci1.us-west-2.aws-dev.app.snowflake.com/artifactory/development-maven-virtual
+else
+    WIREMOCK_BASE_URL=https://repo1.maven.org/maven2
+fi
+curl ${WIREMOCK_BASE_URL}/org/wiremock/wiremock-standalone/${WIREMOCK_VERSION}/wiremock-standalone-${WIREMOCK_VERSION}.jar --output ${CONNECTOR_DIR}/.wiremock/wiremock-standalone.jar
 
 # Run tests
 cd $CONNECTOR_DIR
-if [[ "$is_old_driver" == "true" ]]; then
-    # Old Driver Test
-    echo "[Info] Running old connector tests"
-    python${SETUP_PYTHON_VERSION} -m tox -e olddriver
-else
-    for PYTHON_VERSION in ${PYTHON_VERSIONS}; do
-        echo "[Info] Testing with Python ${PYTHON_VERSION}"
+for PYTHON_VERSION in ${PYTHON_VERSIONS}; do
+    echo "[Info] Testing with Python ${PYTHON_VERSION}"
 
-        # Check if the Python version is installed
-        if ! command -v python${PYTHON_VERSION} &> /dev/null; then
-            echo "[Warning] Python ${PYTHON_VERSION} not found, skipping..."
-            continue
-        fi
+    # Check if the Python version is installed
+    if ! command -v python${PYTHON_VERSION} &> /dev/null; then
+        echo "[Warning] Python ${PYTHON_VERSION} not found, skipping..."
+        continue
+    fi
 
-        SHORT_VERSION=$(python${PYTHON_VERSION} -c "print('${PYTHON_VERSION}'.replace('.', ''))")
+    SHORT_VERSION=$(python${PYTHON_VERSION} -c "print('${PYTHON_VERSION}'.replace('.', ''))")
 
-        # Look for manylinux wheels (Rocky Linux 9 should be compatible with manylinux wheels)
-        CONNECTOR_WHL=$(ls $CONNECTOR_DIR/dist/snowflake_connector_python*cp${SHORT_VERSION}*manylinux*.whl 2>/dev/null | sort -r | head -n 1)
+    # Look for manylinux wheels (Rocky Linux 9 should be compatible with manylinux wheels)
+    CONNECTOR_WHL=$(ls $CONNECTOR_DIR/dist/snowflake_connector_python*cp${SHORT_VERSION}*manylinux*.whl 2>/dev/null | sort -r | head -n 1)
 
-        if [[ -z "$CONNECTOR_WHL" ]]; then
-            echo "[Warning] No manylinux wheel found for Python ${PYTHON_VERSION}, skipping..."
-            continue
-        fi
+    if [[ -z "$CONNECTOR_WHL" ]]; then
+        echo "[Warning] No manylinux wheel found for Python ${PYTHON_VERSION}, skipping..."
+        continue
+    fi
 
-        TEST_LIST=`echo py${PYTHON_VERSION/\./}-{extras,unit-parallel,integ-parallel,pandas-parallel,sso}-ci | sed 's/ /,/g'`
-        TEST_ENVLIST=fix_lint,$TEST_LIST,py${PYTHON_VERSION/\./}-coverage
-        echo "[Info] Running tox for ${TEST_ENVLIST}"
+    TEST_LIST=`echo py${PYTHON_VERSION/\./}-{extras,unit-parallel,integ-parallel,pandas-parallel,sso}-ci | sed 's/ /,/g'`
+    TEST_ENVLIST=fix_lint,$TEST_LIST,py${PYTHON_VERSION/\./}-coverage
+    echo "[Info] Running tox for ${TEST_ENVLIST}"
 
-        python${PYTHON_VERSION} -m tox run -e ${TEST_ENVLIST} --installpkg ${CONNECTOR_WHL}
-    done
-fi
+    python${PYTHON_VERSION} -m tox run -e ${TEST_ENVLIST} --installpkg ${CONNECTOR_WHL}
+done

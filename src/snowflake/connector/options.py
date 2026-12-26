@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import os
+import sys
 import warnings
 from importlib.metadata import PackageNotFoundError, distribution
 from logging import getLogger
@@ -72,6 +74,12 @@ class MissingAioBoto3(MissingOptionalDependency):
     _dep_name = "aioboto3"
 
 
+class MissingAzureIdentity(MissingOptionalDependency):
+    """The class is specifically for azure-identity optional dependency."""
+
+    _dep_name = "azure-identity"
+
+
 ModuleLikeObject = Union[ModuleType, MissingOptionalDependency]
 
 
@@ -85,57 +93,114 @@ def warn_incompatible_dep(
     )
 
 
+class _LazyModule(ModuleType):
+    """A stand-in for a module that is imported on first attribute access.
+
+    Importing pandas and pyarrow takes a significant share of the time it takes to import
+    this package, and most programs that import it never use them.
+
+    Instances are deliberately kept out of ``sys.modules``. Code that scans ``sys.modules``
+    (``inspect.getmodule``, ``warnings``, ``pickle``) would otherwise trigger the real import.
+
+    An instance stays a stand-in after the real module is imported, so it is not
+    ``sys.modules[name]``: ``mock.patch("snowflake.connector.options.pandas.X")`` patches the
+    stand-in rather than the real module, and looking up dunders such as ``__file__`` or
+    ``__wrapped__`` imports the real module.
+
+    If the real module cannot be imported, attribute access raises ``MissingDependencyError``,
+    like ``MissingOptionalDependency``.
+    """
+
+    def __init__(self, name: str, dep_name: str) -> None:
+        super().__init__(name)
+        self.__dict__["_lazy_module"] = None
+        self.__dict__["_dep_name"] = dep_name
+
+    def _load(self) -> ModuleType:
+        module = self.__dict__["_lazy_module"]
+        if module is None:
+            try:
+                module = importlib.import_module(self.__name__)
+            except ImportError as e:
+                raise errors.MissingDependencyError(self.__dict__["_dep_name"]) from e
+            self.__dict__["_lazy_module"] = module
+        return module
+
+    def __getattr__(self, item: str):
+        # Only called when normal lookup fails, i.e. for anything the real module defines.
+        return getattr(self._load(), item)
+
+    def __dir__(self):
+        return dir(self._load())
+
+    def __repr__(self) -> str:
+        return f"<lazy module {self.__name__!r}>"
+
+
+def _lazy_import(name: str, dep_name: str) -> ModuleType | None:
+    """Returns the module if it is already imported, a lazy stand-in if it is installed, else None.
+
+    This does not import the module.
+    """
+    module = sys.modules.get(name)
+    if module is not None:
+        return module
+    try:
+        spec = importlib.util.find_spec(name)
+    except (ImportError, ValueError):
+        return None
+    return _LazyModule(name, dep_name) if spec is not None else None
+
+
 def _import_or_missing_pandas_option() -> (
     tuple[ModuleLikeObject, ModuleLikeObject, bool]
 ):
-    """This function tries importing the following packages: pandas, pyarrow.
+    """This function looks for the following packages: pandas, pyarrow.
 
-    If available it returns pandas and pyarrow packages with a flag of whether they were imported.
+    If both are installed it returns them, as modules that are imported on first use, together with
+    a flag saying they are available. Importing them is deferred because it is slow.
+    The flag therefore means that both packages are installed, not that they can be imported:
+    for a broken installation it is True, and first use raises MissingDependencyError.
     It also warns users if they have an unsupported pyarrow version installed if possible.
     """
-    try:
-        pandas = importlib.import_module("pandas")
-        # since we enable relative imports without dots this import gives us an issues when ran from test directory
-        from pandas import DataFrame  # NOQA
-
-        pyarrow = importlib.import_module("pyarrow")
-
-        # set default memory pool to system for pyarrow to_pandas conversion
-        if "ARROW_DEFAULT_MEMORY_POOL" not in os.environ:
-            os.environ["ARROW_DEFAULT_MEMORY_POOL"] = "system"
-
-        # Check whether we have the currently supported pyarrow installed
-        try:
-            pyarrow_dist = distribution("pyarrow")
-            snowflake_connector_dist = distribution("snowflake-connector-python")
-
-            dependencies = snowflake_connector_dist.metadata.get_all(
-                "Requires-Dist", []
-            )
-            pandas_pyarrow_extra = None
-            for dependency in dependencies:
-                dep = Requirement(dependency)
-                if (
-                    dep.marker is not None
-                    and dep.marker.evaluate({"extra": "pandas"})
-                    and dep.name == "pyarrow"
-                ):
-                    pandas_pyarrow_extra = dep
-                    break
-
-            installed_pyarrow_version = pyarrow_dist.version
-            if not pandas_pyarrow_extra.specifier.contains(installed_pyarrow_version):
-                warn_incompatible_dep(
-                    "pyarrow", installed_pyarrow_version, pandas_pyarrow_extra
-                )
-
-        except PackageNotFoundError as e:
-            logger.info(
-                f"Cannot determine if compatible pyarrow is installed because of missing package(s): {e}"
-            )
-        return pandas, pyarrow, True
-    except ImportError:
+    pandas = _lazy_import("pandas", "pandas")
+    pyarrow = _lazy_import("pyarrow", "pandas")
+    if pandas is None or pyarrow is None:
         return MissingPandas(), MissingPandas(), False
+
+    # set default memory pool to system for pyarrow to_pandas conversion
+    # this has to be set before pyarrow is imported
+    if "ARROW_DEFAULT_MEMORY_POOL" not in os.environ:
+        os.environ["ARROW_DEFAULT_MEMORY_POOL"] = "system"
+
+    # Check whether we have the currently supported pyarrow installed
+    try:
+        pyarrow_dist = distribution("pyarrow")
+        snowflake_connector_dist = distribution("snowflake-connector-python")
+
+        dependencies = snowflake_connector_dist.metadata.get_all("Requires-Dist", [])
+        pandas_pyarrow_extra = None
+        for dependency in dependencies:
+            dep = Requirement(dependency)
+            if (
+                dep.marker is not None
+                and dep.marker.evaluate({"extra": "pandas"})
+                and dep.name == "pyarrow"
+            ):
+                pandas_pyarrow_extra = dep
+                break
+
+        installed_pyarrow_version = pyarrow_dist.version
+        if not pandas_pyarrow_extra.specifier.contains(installed_pyarrow_version):
+            warn_incompatible_dep(
+                "pyarrow", installed_pyarrow_version, pandas_pyarrow_extra
+            )
+
+    except PackageNotFoundError as e:
+        logger.info(
+            f"Cannot determine if compatible pyarrow is installed because of missing package(s): {e}"
+        )
+    return pandas, pyarrow, True
 
 
 def _import_or_missing_keyring_option() -> tuple[ModuleLikeObject, bool]:
@@ -172,8 +237,23 @@ def _import_or_missing_aioboto_option() -> (
         return MissingAioBotocore(), MissingAioBoto3(), False
 
 
+def _import_or_missing_azure_identity_option() -> (
+    tuple[ModuleLikeObject, ModuleLikeObject, bool]
+):
+    """This function tries importing azure.identity and azure.identity.aio."""
+    try:
+        azure_identity = importlib.import_module("azure.identity")
+        azure_identity_aio = importlib.import_module("azure.identity.aio")
+        return azure_identity, azure_identity_aio, True
+    except ImportError:
+        return MissingAzureIdentity(), MissingAzureIdentity(), False
+
+
 # Create actual constants to be imported from this file
 pandas, pyarrow, installed_pandas = _import_or_missing_pandas_option()
 keyring, installed_keyring = _import_or_missing_keyring_option()
 botocore, boto3, installed_boto = _import_or_missing_boto_option()
 aiobotocore, aioboto3, installed_aioboto = _import_or_missing_aioboto_option()
+azure_identity, azure_identity_aio, installed_azure_identity = (
+    _import_or_missing_azure_identity_option()
+)

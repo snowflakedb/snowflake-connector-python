@@ -6,6 +6,7 @@ import logging
 import os
 import pathlib
 import re
+import ssl
 import sys
 import traceback
 import typing
@@ -38,6 +39,17 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 
 from . import errors
+from ._connection_identifier_shape import (
+    ConnectionIdentifierShape,
+    build_shape_telemetry_message,
+    record_input_shape,
+)
+from ._ocsp_mode import (
+    IGNORED_OCSP_SUPPORT_PARAMS_WARNING,
+    ignored_ocsp_support_params,
+    resolve_ocsp_mode,
+    snapshot_ocsp_explicit_params,
+)
 from ._query_context_cache import QueryContextCache
 from ._utils import (
     _DEFAULT_VALUE_SERVER_DOP_CAP_FOR_FILE_TRANSFER,
@@ -71,7 +83,9 @@ from .constants import (
     _CONNECTIVITY_ERR_MSG,
     _DOMAIN_NAME_MAP,
     _OAUTH_DEFAULT_SCOPE,
+    ENV_VAR_MIN_TLS_VERSION,
     ENV_VAR_PARTNER,
+    ENV_VAR_TLS_CIPHERS,
     OCSP_ROOT_CERTS_DICT_LOCK_TIMEOUT_DEFAULT_NO_TIMEOUT,
     PARAMETER_AUTOCOMMIT,
     PARAMETER_CLIENT_PREFETCH_THREADS,
@@ -87,6 +101,8 @@ from .constants import (
     PARAMETER_TIMEZONE,
     OCSPMode,
     QueryStatus,
+    get_min_tls_version,
+    get_tls_ciphers,
 )
 from .converter import SnowflakeConverter
 from .crl import CRLConfig
@@ -114,7 +130,13 @@ from .errorcode import (
     ER_NO_USER,
     ER_NOT_IMPLICITY_SNOWFLAKE_DATATYPE,
 )
-from .errors import DatabaseError, Error, OperationalError, ProgrammingError
+from .errors import (
+    DatabaseError,
+    Error,
+    NonRetryableTlsError,
+    OperationalError,
+    ProgrammingError,
+)
 from .log_configuration import EasyLoggingConfigPython
 from .network import (
     DEFAULT_AUTHENTICATOR,
@@ -132,6 +154,7 @@ from .network import (
     ReauthenticationRequest,
     SnowflakeRestful,
 )
+from .secret_detector import SecretDetector
 from .session_manager import (
     HttpConfig,
     ProxySupportAdapterFactory,
@@ -142,8 +165,14 @@ from .sqlstate import SQLSTATE_CONNECTION_NOT_EXISTS, SQLSTATE_FEATURE_NOT_SUPPO
 from .telemetry import TelemetryClient, TelemetryData, TelemetryField
 from .time_util import HeartBeatTimer, get_time_millis
 from .url_util import extract_top_level_domain_from_hostname
-from .util_text import construct_hostname, expand_tilde, parse_account, split_statements
-from .wif_util import AttestationProvider
+from .util_text import (
+    construct_hostname,
+    expand_tilde,
+    is_valid_account_identifier,
+    parse_account,
+    split_statements,
+)
+from .wif_util import AttestationProvider, parse_workload_identity_host
 
 if sys.version_info >= (3, 13) or typing.TYPE_CHECKING:
     CursorCls = TypeVar("CursorCls", bound=SnowflakeCursorBase, default=SnowflakeCursor)
@@ -154,6 +183,13 @@ DEFAULT_CLIENT_PREFETCH_THREADS = 4
 MAX_CLIENT_PREFETCH_THREADS = 10
 MAX_CLIENT_FETCH_THREADS = 1024
 DEFAULT_BACKOFF_POLICY = exponential_backoff()
+
+# Local kill switch for the client_connection_identifier_shape in-band
+# telemetry event (case-insensitive "true" disables emission). Sibling
+# drivers use the same env-var name for the same purpose.
+# TODO(SNOW-3548350): remove together with the telemetry emission
+# (target: 2026-11-30).
+_DISABLE_CONNECTION_SHAPE_ENV = "SF_TELEMETRY_DISABLE_CONNECTION_SHAPE"
 
 
 def DefaultConverterClass() -> type:
@@ -248,6 +284,14 @@ DEFAULT_CONFIGURATION: dict[str, tuple[Any, type | tuple[type, ...]]] = {
     "workload_identity_provider": (None, (type(None), AttestationProvider)),
     "workload_identity_entra_resource": (None, (type(None), str)),
     "workload_identity_impersonation_path": (None, (type(None), list[str])),
+    "workload_identity_aws_use_outbound_token": (
+        False,
+        bool,
+    ),  # Opt into AWS WIF JWT attestation via STS GetWebIdentityToken instead of the default SigV4 GetCallerIdentity method
+    "workload_identity_host": (
+        None,
+        (type(None), str),
+    ),  # Optional STS host or URL override for AWS WIF
     "mfa_callback": (None, (type(None), Callable)),
     "password_callback": (None, (type(None), Callable)),
     "auth_class": (None, (type(None), AuthByPlugin)),
@@ -259,7 +303,10 @@ DEFAULT_CONFIGURATION: dict[str, tuple[Any, type | tuple[type, ...]]] = {
     "internal_application_name": (CLIENT_NAME, (type(None), str)),
     "internal_application_version": (CLIENT_VERSION, (type(None), str)),
     "disable_ocsp_checks": (False, bool),
-    "ocsp_fail_open": (True, bool),  # fail open on ocsp issues, default true
+    "ocsp_fail_open": (
+        None,
+        (type(None), bool),
+    ),  # None = unset (not an opt-in); True/False only when the user set it
     "ocsp_root_certs_dict_lock_timeout": (
         OCSP_ROOT_CERTS_DICT_LOCK_TIMEOUT_DEFAULT_NO_TIMEOUT,  # no timeout
         int,
@@ -286,6 +333,11 @@ DEFAULT_CONFIGURATION: dict[str, tuple[Any, type | tuple[type, ...]]] = {
     "service_name": (None, (type(None), str)),  # snowflake
     "support_negative_year": (True, bool),  # snowflake
     "log_max_query_length": (LOG_MAX_QUERY_LENGTH, int),  # snowflake
+    # SQL text and bind values can contain confidential data. Both stay off
+    # until opted in. log_query_parameters has no effect unless log_query_text
+    # is also true. Each enabled flag logs one warning at connect time.
+    "log_query_text": (False, bool),
+    "log_query_parameters": (False, bool),
     "disable_request_pooling": (False, bool),  # snowflake
     # Cache SSO ID tokens to avoid repeated browser popups. Must be enabled on the server-side.
     # Storage: keyring (macOS/Windows), file (Linux). Auto-enabled on macOS/Windows.
@@ -501,6 +553,26 @@ for m in [method for method in dir(errors) if callable(getattr(errors, method))]
 logger = getLogger(__name__)
 
 
+class _LazyQueryLog:
+    """Defer query mask+format until a log record is actually emitted.
+
+    ``logging`` only calls ``str()`` on a positional arg when a handler emits
+    the record (i.e. after the level check passes), so wrapping the
+    ``SecretDetector`` masking here avoids paying for it when the record is
+    disabled, without a ``getEffectiveLevel()`` guard at each call site.
+    """
+
+    __slots__ = ("_format", "_query")
+
+    def __init__(self, format_fn: Callable[[str], str], query: Any) -> None:
+        self._format = format_fn
+        self._query = query
+
+    def __str__(self) -> str:
+        query = self._query if isinstance(self._query, str) else str(self._query)
+        return self._format(query)
+
+
 class TypeAndBinding(NamedTuple):
     """Stores the type name and the Snowflake binding."""
 
@@ -514,12 +586,14 @@ class SnowflakeConnection:
     Use connect(..) to get the object.
 
     Attributes:
-        insecure_mode (deprecated): Whether or not the connection is in OCSP disabled mode. It means that the connection
-            validates the TLS certificate but doesn't check revocation status with OCSP provider.
-        disable_ocsp_checks: Whether or not the connection is in OCSP disabled mode. It means that the connection
-            validates the TLS certificate but doesn't check revocation status with OCSP provider.
-        ocsp_fail_open: Whether or not the connection is in fail open mode. Fail open mode decides if TLS certificates
-            continue to be validated. Revoked certificates are blocked. Any other exceptions are disregarded.
+        insecure_mode (deprecated): Same resolved view as disable_ocsp_checks. Prefer disable_ocsp_checks.
+        disable_ocsp_checks: Resolved view of whether this connection skips OCSP. True when OCSP is off
+            (the default unless the user opted in). True disables OCSP, including when
+            ocsp_fail_open is also set. False is the stored default and is not an opt-in.
+        ocsp_fail_open: Stored fail-open preference. True/False is the only OCSP
+            opt-in (True = fail-open, False = fail-closed) unless
+            disable_ocsp_checks/insecure_mode is True. The stored default is None
+            (unset). Forwarding DEFAULT_CONFIGURATION does not opt in.
         ocsp_root_certs_dict_lock_timeout: Timeout for the OCSP root certs dict lock in seconds. Default value is -1, which means no timeout.
         session_id: The session ID of the connection.
         user: The user name used in the connection.
@@ -576,8 +650,6 @@ class SnowflakeConnection:
         check_arrow_conversion_error_on_every_column: When true, the error check after the conversion from arrow to python types will happen for every column in the row. This is a new behaviour which fixes the bug that caused the type errors to trigger silently when occurring at any place other than last column in a row. To revert the previous (faulty) behaviour, please set this flag to false.
     """
 
-    OCSP_ENV_LOCK = Lock()
-
     def __init__(
         self,
         connection_name: str | None = None,
@@ -633,6 +705,7 @@ class SnowflakeConnection:
 
         for name, (value, _) in DEFAULT_CONFIGURATION.items():
             setattr(self, f"_{name}", value)
+        self._ocsp_explicit: frozenset[str] = frozenset()
 
         self.heartbeat_thread = None
         is_kwargs_empty = not kwargs
@@ -649,6 +722,7 @@ class SnowflakeConnection:
                 DeprecationWarning,
                 stacklevel=2,
             )
+            self._insecure_mode = kwargs["insecure_mode"]
 
             if (
                 "disable_ocsp_checks" in kwargs
@@ -693,6 +767,7 @@ class SnowflakeConnection:
         self._log_telemetry_imported_packages()
         self._log_nanoarrow_import()
         self._log_minicore_import()
+        self._log_connection_identifier_shape()
         # check SNOW-1218851 for long term improvement plan to refactor ocsp code
         atexit.register(self._close_at_exit)
 
@@ -700,27 +775,114 @@ class SnowflakeConnection:
         self._file_operation_parser = FileOperationParser(self)
         self._stream_downloader = StreamDownloader(self)
 
+    def _validate_min_tls_version(self) -> None:
+        """Reject a malformed ``SNOWFLAKE_MIN_TLS_VERSION`` before any I/O.
+
+        The floor is otherwise resolved lazily, during the first TLS handshake,
+        where a bad value surfaces as a bare ``ValueError`` raised from deep
+        inside the HTTP stack. Checking it here turns that into an ordinary
+        connection-time ``ProgrammingError`` naming the variable.
+
+        ``ssl_wrap_socket`` keeps its own strict parse rather than trusting this
+        check: the variable is read per handshake and can change after
+        ``connect()``, and not every TLS connection originates from a
+        ``SnowflakeConnection``.
+        """
+        try:
+            floor = get_min_tls_version()
+            policy = get_tls_ciphers()
+        except ValueError as exc:
+            raise ProgrammingError(msg=str(exc), errno=ER_INVALID_VALUE) from exc
+
+        # A botocore hook that could not be installed means AWS SDK requests are
+        # not honoring the floor. Report it to callers who actually configured one
+        # rather than at import time, which would break users who did not. Checked
+        # before the cipher warnings below: there is no point advising on a cipher
+        # combination for a connection that is about to be refused.
+        from . import ssl_wrap_socket
+
+        hook_error = ssl_wrap_socket.BOTOCORE_MIN_TLS_HOOK_ERROR
+        if (
+            hook_error is not None
+            and os.environ.get(ENV_VAR_MIN_TLS_VERSION, "").strip()
+        ):
+            raise ProgrammingError(
+                msg=(
+                    f"{ENV_VAR_MIN_TLS_VERSION} is set, but the minimum TLS version "
+                    f"cannot be enforced for AWS SDK requests: {hook_error}. Pin a "
+                    f"compatible botocore version, or unset the variable to accept "
+                    f"botocore's own TLS floor."
+                ),
+                errno=ER_INVALID_VALUE,
+            )
+
+        if policy is None:
+            return
+        # Two combinations parse cleanly but cannot do what the operator intended,
+        # so they are worth saying out loud rather than leaving to be discovered
+        # from a handshake that quietly used a cipher they meant to exclude.
+        if policy.tls12 and not policy.tls13 and floor >= ssl.TLSVersion.TLSv1_3:
+            logger.warning(
+                "%s configures only TLS 1.2 ciphers (%s) while %s requires TLS 1.3, "
+                "so none of them can be negotiated.",
+                ENV_VAR_TLS_CIPHERS,
+                policy.tls12,
+                ENV_VAR_MIN_TLS_VERSION,
+            )
+        if policy.tls13 and not policy.tls12 and floor < ssl.TLSVersion.TLSv1_3:
+            logger.warning(
+                "%s restricts TLS 1.3 suites (%s) but names no TLS 1.2 ciphers, and "
+                "TLS 1.2 is still permitted, so a TLS 1.2 handshake would use "
+                "OpenSSL's default ciphers. Set %s to 1.3, or list TLS 1.2 ciphers "
+                "as well.",
+                ENV_VAR_TLS_CIPHERS,
+                policy.tls13,
+                ENV_VAR_MIN_TLS_VERSION,
+            )
+
+    def _validate_account(self, account_str):
+        if not is_valid_account_identifier(account_str):
+            Error.errorhandler_wrapper(
+                self,
+                None,
+                ProgrammingError,
+                {
+                    "msg": "Invalid account identifier: only letters, digits, '_', '-' and '.' (as a label separator) allowed; no slashes or backslashes",
+                    "errno": ER_NO_ACCOUNT_NAME,
+                },
+            )
+
     # Deprecated
     @property
     def insecure_mode(self) -> bool:
-        return self._disable_ocsp_checks
+        return self._ocsp_mode() == OCSPMode.DISABLE_OCSP_CHECKS
 
     @property
     def disable_ocsp_checks(self) -> bool:
-        return self._disable_ocsp_checks
+        return self._ocsp_mode() == OCSPMode.DISABLE_OCSP_CHECKS
 
     @property
-    def ocsp_fail_open(self) -> bool:
+    def ocsp_fail_open(self) -> bool | None:
+        """Stored fail-open preference, not whether OCSP is currently on.
+
+        None means the parameter was not set. True/False is the user-set
+        preference if OCSP is on. Use ``_ocsp_mode()`` to see the resolved mode.
+        """
         return self._ocsp_fail_open
 
     def _ocsp_mode(self) -> OCSPMode:
-        """OCSP mode. DISABLE_OCSP_CHECKS, FAIL_OPEN or FAIL_CLOSED."""
-        if self.disable_ocsp_checks:
-            return OCSPMode.DISABLE_OCSP_CHECKS
-        elif self.ocsp_fail_open:
-            return OCSPMode.FAIL_OPEN
-        else:
-            return OCSPMode.FAIL_CLOSED
+        """OCSP mode. DISABLE_OCSP_CHECKS, FAIL_OPEN or FAIL_CLOSED.
+
+        Default is DISABLE_OCSP_CHECKS unless the user set ocsp_fail_open
+        to True or False. disable_ocsp_checks=True or insecure_mode=True
+        turns OCSP off, including when ocsp_fail_open is set.
+        """
+        return resolve_ocsp_mode(
+            explicit=getattr(self, "_ocsp_explicit", frozenset()),
+            disable_ocsp_checks=self._disable_ocsp_checks,
+            ocsp_fail_open=self._ocsp_fail_open,
+            insecure_mode=getattr(self, "_insecure_mode", None),
+        )
 
     # CRL (Certificate Revocation List) configuration properties
     @property
@@ -1017,6 +1179,32 @@ class SnowflakeConnection:
         return self._log_max_query_length
 
     @property
+    def log_query_text(self) -> bool:
+        """Whether SQL text is written to INFO logs.
+
+        Defaults to false. Query text can contain confidential data, so it
+        stays out of INFO logs unless this is enabled. When enabled, the INFO
+        line is the statement with client-side placeholders still in place.
+        Bind values are included only when ``log_query_parameters`` is also
+        enabled; that line is then the SQL sent to the server. Text is masked
+        and truncated with ``log_max_query_length``, and a warning is logged
+        at connect time. Protect those logs as confidential.
+        """
+        return bool(getattr(self, "_log_query_text", False))
+
+    @property
+    def log_query_parameters(self) -> bool:
+        """Whether bind-parameter values are written to INFO logs.
+
+        Defaults to false and has no effect unless ``log_query_text`` is also
+        true. Bind values can contain confidential data. When both are
+        enabled, values are masked and truncated with ``log_max_query_length``
+        before they are written, and a warning is logged at connect time.
+        Protect those logs as confidential.
+        """
+        return bool(getattr(self, "_log_query_parameters", False))
+
+    @property
     def disable_request_pooling(self) -> bool:
         return self._disable_request_pooling
 
@@ -1118,6 +1306,7 @@ class SnowflakeConnection:
     def connect(self, **kwargs) -> None:
         """Establishes connection to Snowflake."""
         logger.debug("connect")
+        self._validate_min_tls_version()
         if len(kwargs) > 0:
             self.__config(**kwargs)
 
@@ -1340,15 +1529,6 @@ class SnowflakeConnection:
             name = m if not m.startswith("_") else m[1:]
             setattr(self, name, getattr(errors, m))
 
-    @staticmethod
-    def setup_ocsp_privatelink(app, hostname) -> None:
-        hostname = hostname.lower()
-        SnowflakeConnection.OCSP_ENV_LOCK.acquire()
-        ocsp_cache_server = f"http://ocsp.{hostname}/ocsp_response_cache.json"
-        os.environ["SF_OCSP_RESPONSE_CACHE_SERVER_URL"] = ocsp_cache_server
-        logger.debug("OCSP Cache Server is updated: %s", ocsp_cache_server)
-        SnowflakeConnection.OCSP_ENV_LOCK.release()
-
     def __open_connection(self):
         """Opens a new network connection."""
         self.converter = self._converter_class(
@@ -1365,17 +1545,16 @@ class SnowflakeConnection:
         )
         logger.debug("REST API object was created: %s:%s", self.host, self.port)
 
+        # The PrivateLink OCSP cache URL is now derived per-connection inside
+        # OCSPServer from this connection's hostname (SNOW-3675581); the driver
+        # does not write SF_OCSP_RESPONSE_CACHE_SERVER_URL to the process
+        # environment. An operator-set value is still honored (and takes
+        # precedence) -- log it if present.
         if "SF_OCSP_RESPONSE_CACHE_SERVER_URL" in os.environ:
             logger.debug(
                 "Custom OCSP Cache Server URL found in environment - %s",
                 os.environ["SF_OCSP_RESPONSE_CACHE_SERVER_URL"],
             )
-
-        if ".privatelink.snowflakecomputing." in self.host.lower():
-            SnowflakeConnection.setup_ocsp_privatelink(self.application, self.host)
-        else:
-            if "SF_OCSP_RESPONSE_CACHE_SERVER_URL" in os.environ:
-                del os.environ["SF_OCSP_RESPONSE_CACHE_SERVER_URL"]
 
         if self._session_parameters is None:
             self._session_parameters = {}
@@ -1457,6 +1636,7 @@ class SnowflakeConnection:
                     self.host,
                     self.user,
                     self._session_parameters,
+                    role=self._role or "",
                 )
                 # Depending on whether self._rest.id_token is available we do different
                 #  auth_instance
@@ -1529,6 +1709,7 @@ class SnowflakeConnection:
                     refresh_token_enabled=self._oauth_enable_refresh_tokens,
                     external_browser_timeout=self._external_browser_timeout,
                     enable_single_use_refresh_tokens=self._oauth_enable_single_use_refresh_tokens,
+                    role=self._role or "",
                 )
             elif self._authenticator == OAUTH_CLIENT_CREDENTIALS:
                 if self._role and (self._oauth_scope == ""):
@@ -1556,6 +1737,7 @@ class SnowflakeConnection:
                         self.host,
                         self.user,
                         self._session_parameters,
+                        role="",
                     )
                 self.auth_class = AuthByUsrPwdMfa(
                     password=self._password,
@@ -1595,6 +1777,7 @@ class SnowflakeConnection:
                     not in (
                         AttestationProvider.GCP,
                         AttestationProvider.AWS,
+                        AttestationProvider.AZURE,
                     )
                 ):
                     Error.errorhandler_wrapper(
@@ -1602,15 +1785,29 @@ class SnowflakeConnection:
                         None,
                         ProgrammingError,
                         {
-                            "msg": "workload_identity_impersonation_path is currently only supported for GCP and AWS.",
+                            "msg": "workload_identity_impersonation_path is currently only supported for GCP, AWS, and AZURE.",
                             "errno": ER_INVALID_WIF_SETTINGS,
                         },
                     )
+                if self._workload_identity_host:
+                    if self._workload_identity_provider != AttestationProvider.AWS:
+                        Error.errorhandler_wrapper(
+                            self,
+                            None,
+                            ProgrammingError,
+                            {
+                                "msg": "workload_identity_host is supported only for AWS",
+                                "errno": ER_INVALID_WIF_SETTINGS,
+                            },
+                        )
+                    parse_workload_identity_host(self._workload_identity_host)
                 self.auth_class = AuthByWorkloadIdentity(
                     provider=self._workload_identity_provider,
                     token=self._token,
                     entra_resource=self._workload_identity_entra_resource,
                     impersonation_path=self._workload_identity_impersonation_path,
+                    aws_use_outbound_token=self._workload_identity_aws_use_outbound_token,
+                    workload_identity_host=self._workload_identity_host,
                 )
             else:
                 # okta URL, e.g., https://<account>.okta.com/
@@ -1636,6 +1833,25 @@ class SnowflakeConnection:
     def __config(self, **kwargs):
         """Sets up parameters in the connection object."""
         logger.debug("__config")
+        # Capture connection-identifier shape from the raw user-supplied kwargs
+        # before any normalization (the setattr loop below, construct_hostname
+        # at "account" handling, or parse_account further down) runs.
+        # Idempotent: only set on the first __config call so the original
+        # user intent isn't overwritten by a later reconfigure with derived
+        # values. Consumed by _log_connection_identifier_shape.
+        # TODO(SNOW-3548350): remove with the telemetry emission
+        # (target: 2026-11-30).
+        if getattr(self, "_connection_identifier_shape", None) is None:
+            self._connection_identifier_shape: ConnectionIdentifierShape = (
+                record_input_shape(kwargs)
+            )
+        # Capture OCSP keys present on the merged user/toml dict before
+        # DEFAULT_CONFIGURATION values are treated as if the user set them.
+        # Union on reconfigure so a later connect(warehouse=...) does not
+        # forget an earlier opt-in.
+        self._ocsp_explicit = getattr(
+            self, "_ocsp_explicit", frozenset()
+        ) | snapshot_ocsp_explicit_params(kwargs)
         # Handle special cases first
         if "sequence_counter" in kwargs:
             self.sequence_counter = kwargs["sequence_counter"]
@@ -1682,6 +1898,8 @@ class SnowflakeConnection:
                         stacklevel=4,
                     )
             setattr(self, "_" + name, value)
+
+        self._warn_query_logging_risk()
 
         if self._numpy:
             try:
@@ -1786,10 +2004,12 @@ class SnowflakeConnection:
                 "workload_identity_provider",
                 "workload_identity_entra_resource",
                 "workload_identity_impersonation_path",
+                "workload_identity_aws_use_outbound_token",
+                "workload_identity_host",
             ]
             for dependent_option in workload_identity_dependent_options:
                 if (
-                    self.__getattribute__(f"_{dependent_option}") is not None
+                    self.__getattribute__(f"_{dependent_option}")
                     and self._authenticator != WORKLOAD_IDENTITY_AUTHENTICATOR
                 ):
                     Error.errorhandler_wrapper(
@@ -1832,8 +2052,11 @@ class SnowflakeConnection:
                 ProgrammingError,
                 {"msg": "Account must be specified", "errno": ER_NO_ACCOUNT_NAME},
             )
-        if self._account and "." in self._account:
-            self._account = parse_account(self._account)
+
+        if self._account:
+            self._validate_account(self._account)
+            if "." in self._account:
+                self._account = parse_account(self._account)
 
         if not isinstance(self._backoff_policy, Callable) or not isinstance(
             self._backoff_policy(), Iterator
@@ -1848,7 +2071,8 @@ class SnowflakeConnection:
                 },
             )
 
-        if self.ocsp_fail_open:
+        ocsp_mode = self._ocsp_mode()
+        if ocsp_mode == OCSPMode.FAIL_OPEN:
             logger.debug(
                 "This connection is in OCSP Fail Open Mode. "
                 "TLS Certificates would be checked for validity "
@@ -1857,12 +2081,26 @@ class SnowflakeConnection:
                 "failures would be disregarded in favor of "
                 "connectivity."
             )
-
-        if self.disable_ocsp_checks:
+        elif ocsp_mode == OCSPMode.FAIL_CLOSED:
+            logger.debug(
+                "This connection is in OCSP Fail Closed Mode. "
+                "TLS Certificates would be checked for validity "
+                "and revocation status. Certificate Revocation "
+                "related exceptions or OCSP Responder failures "
+                "would cause the connection to fail."
+            )
+        else:
             logger.debug(
                 "This connection runs with disabled OCSP checks. "
                 "Revocation status of the certificate will not be checked against OCSP Responder."
             )
+            ignored = ignored_ocsp_support_params(self._ocsp_explicit)
+            if ignored:
+                logger.warning(
+                    IGNORED_OCSP_SUPPORT_PARAMS_WARNING.format(
+                        params=", ".join(ignored)
+                    )
+                )
 
     def cmd_query(
         self,
@@ -1936,9 +2174,14 @@ class SnowflakeConnection:
             ret["data"] = {}
         if _update_current_object:
             data = ret["data"]
-            if "finalDatabaseName" in data and data["finalDatabaseName"] is not None:
+            is_context_switch = sql.strip().upper().startswith("USE ")
+            if data.get("finalDatabaseName") is not None and (
+                self._database is not None or is_context_switch
+            ):
                 self._database = data["finalDatabaseName"]
-            if "finalSchemaName" in data and data["finalSchemaName"] is not None:
+            if data.get("finalSchemaName") is not None and (
+                self._schema is not None or is_context_switch
+            ):
                 self._schema = data["finalSchemaName"]
             if "finalWarehouseName" in data and data["finalWarehouseName"] is not None:
                 self._warehouse = data["finalWarehouseName"]
@@ -1967,7 +2210,22 @@ class SnowflakeConnection:
             ):
                 # IDToken and OAuth auth need to authenticate through
                 # SSO if its credential has expired
-                self._reauthenticate()
+                result = self._reauthenticate()
+                # AuthByIdToken re-establishes the session inside reauthenticate()
+                # (it swaps to browser auth and re-runs _authenticate). The OAuth
+                # authenticators only obtain a fresh access token, so we must
+                # re-post the login here to actually establish a session with the
+                # new token - otherwise the connection is left without a session
+                # token and the first query fails with 250002 (connection closed).
+                # prepare() short-circuits on the in-memory token (tokens load from
+                # cache only once per connection), so this does not loop back into
+                # another refresh.
+                if (
+                    type(auth_instance) in (AuthByOauthCode, AuthByOauthCredentials)
+                    and isinstance(result, dict)
+                    and result.get("success")
+                ):
+                    self._authenticate(auth_instance)
             else:
                 self._authenticate(auth_instance)
 
@@ -2002,6 +2260,13 @@ class SnowflakeConnection:
                 password_callback=self._password_callback,
                 session_parameters=self._session_parameters,
             )
+        except NonRetryableTlsError:
+            # A TLS failure that cannot succeed on a retry (version floor the peer
+            # can't meet, untrusted certificate, hostname mismatch). Re-raise it
+            # so the caller sees the diagnosis; the retry loop below would burn
+            # the login timeout and then replace it with a generic
+            # "could not connect" message that points at the firewall instead.
+            raise
         except OperationalError as e:
             logger.debug(
                 "Operational Error raised at authentication"
@@ -2212,7 +2477,11 @@ class SnowflakeConnection:
 
     def _cancel_query(self, sql: str, request_id: UUID) -> dict[str, bool | None]:
         """Cancels the query with the exact SQL query and requestId."""
-        logger.debug("_cancel_query sql=[%s], request_id=[%s]", sql, request_id)
+        logger.debug(
+            "_cancel_query sql=[%s], request_id=[%s]",
+            self._format_query_for_log_lazy(sql),
+            request_id,
+        )
         url_parameters = {REQUEST_ID: str(uuid.uuid4())}
 
         return self.rest.request(
@@ -2328,13 +2597,60 @@ class SnowflakeConnection:
             elif PARAMETER_QUERY_CONTEXT_CACHE_SIZE == name:
                 self.query_context_cache_size = value
 
+    def _warn_query_logging_risk(self) -> None:
+        """Log one warning for each query-logging flag that is enabled.
+
+        ``log_query_parameters`` warns on its own. Bind values are written
+        only when ``log_query_text`` is also true.
+        """
+        if self.log_query_text:
+            logger.warning(
+                "log_query_text is enabled: SQL query text will appear in logs - "
+                "ensure logs are protected as confidential data"
+            )
+        if self.log_query_parameters:
+            logger.warning(
+                "log_query_parameters is enabled: bind parameter values will appear in logs - "
+                "ensure logs are protected as confidential data"
+            )
+
+    def _log_query_at_info(
+        self,
+        query: str,
+        params: Any = None,
+        *,
+        log: logging.Logger | None = None,
+    ) -> None:
+        """INFO-log SQL text and, when both flags are on, bind values.
+
+        ``log_query_parameters`` is ignored unless ``log_query_text`` is true.
+        Masking and truncation run only if the record is emitted.
+        """
+        if not self.log_query_text:
+            return
+        active = logger if log is None else log
+        active.info("query: [%s]", self._format_query_for_log_lazy(query))
+        if self.log_query_parameters and params is not None:
+            active.info(
+                "query parameters: [%s]",
+                self._format_query_for_log_lazy(params),
+            )
+
     def _format_query_for_log(self, query: str) -> str:
         ret = " ".join(line.strip() for line in query.split("\n"))
+        # SNOW-3675590: SQL text can embed cloud credentials (e.g. COPY/CREATE
+        # STAGE CREDENTIALS=(...), PUT/GET), so mask before the query reaches
+        # any log handler.
+        ret = SecretDetector.mask_secrets(ret).masked_text
         return (
             ret
             if len(ret) < self.log_max_query_length
             else ret[0 : self.log_max_query_length] + "..."
         )
+
+    def _format_query_for_log_lazy(self, query: Any) -> _LazyQueryLog:
+        """Lazy ``_format_query_for_log`` — masks only if the record is emitted."""
+        return _LazyQueryLog(self._format_query_for_log, query)
 
     def __enter__(self) -> SnowflakeConnection:
         """Context manager."""
@@ -2561,6 +2877,47 @@ class SnowflakeConnection:
                     TelemetryField.KEY_TYPE.value: TelemetryField.NANOARROW_IMPORT.value,
                     TelemetryField.KEY_VALUE.value: build_nanoarrow_usage_for_telemetry(),
                 },
+                timestamp=ts,
+                connection=self,
+            )
+        )
+
+    def _log_connection_identifier_shape(self):
+        """Emit a single client_connection_identifier_shape in-band telemetry
+        record describing which connection-identifier fields the user supplied.
+
+        Honors a local environment kill switch
+        ``SF_TELEMETRY_DISABLE_CONNECTION_SHAPE`` (case-insensitive ``"true"``)
+        and the post-login ``CLIENT_TELEMETRY_ENABLED`` server parameter (via
+        ``self.telemetry_enabled`` consulted inside ``_log_telemetry``).
+
+        TODO(SNOW-3548350): remove together with the supporting
+        ``ConnectionIdentifierShape`` capture (target: 2026-11-30).
+        """
+        # Mirrors gosnowflake's ``strings.EqualFold(os.Getenv(...), "true")``:
+        # case-insensitive ``"true"`` only, with NO surrounding-whitespace
+        # tolerance. Keeping the comparison strict here means a shell
+        # accidentally exporting ``" true "`` (with stray whitespace) leaves
+        # the emission enabled instead of silently disabling it, matching the
+        # Go / Node.js / JDBC siblings byte-for-byte.
+        if os.environ.get(_DISABLE_CONNECTION_SHAPE_ENV, "").lower() == "true":
+            logger.debug(
+                "connection-identifier-shape telemetry disabled via %s",
+                _DISABLE_CONNECTION_SHAPE_ENV,
+            )
+            return
+        shape: ConnectionIdentifierShape | None = getattr(
+            self, "_connection_identifier_shape", None
+        )
+        if shape is None:
+            logger.debug(
+                "connection-identifier-shape telemetry skipped: shape not captured"
+            )
+            return
+        ts = get_time_millis()
+        self._log_telemetry(
+            TelemetryData.from_telemetry_data_dict(
+                from_dict=build_shape_telemetry_message(shape),
                 timestamp=ts,
                 connection=self,
             )

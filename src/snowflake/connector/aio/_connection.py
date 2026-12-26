@@ -23,16 +23,23 @@ from snowflake.connector import (
     OperationalError,
     ProgrammingError,
 )
+from snowflake.connector.errors import NonRetryableTlsError
 
+from .._connection_identifier_shape import (
+    ConnectionIdentifierShape,
+    build_shape_telemetry_message,
+)
 from .._query_context_cache import QueryContextCache
 from ..compat import IS_LINUX, quote, urlencode
 from ..config_manager import CONFIG_MANAGER, _get_default_connection_params
+from ..connection import _DISABLE_CONNECTION_SHAPE_ENV
 from ..connection import DEFAULT_CONFIGURATION as DEFAULT_CONFIGURATION_SYNC
 from ..connection import SnowflakeConnection as SnowflakeConnectionSync
 from ..connection import _get_private_bytes_from_file
 from ..constants import (
     _CONNECTIVITY_ERR_MSG,
     _OAUTH_DEFAULT_SCOPE,
+    ENV_VAR_MIN_TLS_VERSION,
     PARAMETER_AUTOCOMMIT,
     PARAMETER_CLIENT_PREFETCH_THREADS,
     PARAMETER_CLIENT_REQUEST_MFA_TOKEN,
@@ -115,7 +122,6 @@ else:
 
 
 class SnowflakeConnection(SnowflakeConnectionSync):
-    OCSP_ENV_LOCK = asyncio.Lock()
 
     def __init__(
         self,
@@ -228,19 +234,16 @@ class SnowflakeConnection(SnowflakeConnectionSync):
         )
         logger.debug("REST API object was created: %s:%s", self.host, self.port)
 
+        # The PrivateLink OCSP cache URL is now derived per-connection inside
+        # OCSPServer from this connection's hostname (SNOW-3675581); the driver
+        # does not write SF_OCSP_RESPONSE_CACHE_SERVER_URL to the process
+        # environment. An operator-set value is still honored (and takes
+        # precedence) -- log it if present.
         if "SF_OCSP_RESPONSE_CACHE_SERVER_URL" in os.environ:
             logger.debug(
                 "Custom OCSP Cache Server URL found in environment - %s",
                 os.environ["SF_OCSP_RESPONSE_CACHE_SERVER_URL"],
             )
-
-        if ".privatelink.snowflakecomputing." in self.host.lower():
-            await SnowflakeConnection.setup_ocsp_privatelink(
-                self.application, self.host
-            )
-        else:
-            if "SF_OCSP_RESPONSE_CACHE_SERVER_URL" in os.environ:
-                del os.environ["SF_OCSP_RESPONSE_CACHE_SERVER_URL"]
 
         if self._session_parameters is None:
             self._session_parameters = {}
@@ -318,6 +321,7 @@ class SnowflakeConnection(SnowflakeConnectionSync):
                     self.host,
                     self.user,
                     self._session_parameters,
+                    role=self._role or "",
                 )
                 # Depending on whether self._rest.id_token is available we do different
                 #  auth_instance
@@ -390,6 +394,7 @@ class SnowflakeConnection(SnowflakeConnectionSync):
                     refresh_token_enabled=self._oauth_enable_refresh_tokens,
                     external_browser_timeout=self._external_browser_timeout,
                     enable_single_use_refresh_tokens=self._oauth_enable_single_use_refresh_tokens,
+                    role=self._role or "",
                 )
             elif self._authenticator == OAUTH_CLIENT_CREDENTIALS:
                 if self._role and (self._oauth_scope == ""):
@@ -423,6 +428,7 @@ class SnowflakeConnection(SnowflakeConnectionSync):
                         self.host,
                         self.user,
                         self._session_parameters,
+                        role="",
                     )
                 self.auth_class = AuthByUsrPwdMfa(
                     password=self._password,
@@ -451,6 +457,7 @@ class SnowflakeConnection(SnowflakeConnectionSync):
                     not in (
                         AttestationProvider.GCP,
                         AttestationProvider.AWS,
+                        AttestationProvider.AZURE,
                     )
                 ):
                     Error.errorhandler_wrapper(
@@ -458,7 +465,7 @@ class SnowflakeConnection(SnowflakeConnectionSync):
                         None,
                         ProgrammingError,
                         {
-                            "msg": "workload_identity_impersonation_path is currently only supported for GCP and AWS.",
+                            "msg": "workload_identity_impersonation_path is currently only supported for GCP, AWS, and AZURE.",
                             "errno": ER_INVALID_WIF_SETTINGS,
                         },
                     )
@@ -568,6 +575,11 @@ class SnowflakeConnection(SnowflakeConnectionSync):
                 password_callback=self._password_callback,
                 session_parameters=self._session_parameters,
             )
+        except NonRetryableTlsError:
+            # See the sync counterpart: a TLS failure that a retry cannot fix must
+            # surface with its diagnosis rather than be replaced by the generic
+            # "could not connect" message the retry loop below ends with.
+            raise
         except OperationalError as e:
             logger.debug(
                 "Operational Error raised at authentication"
@@ -650,6 +662,7 @@ class SnowflakeConnection(SnowflakeConnectionSync):
         self._rest = None
         for name, (value, _) in DEFAULT_CONFIGURATION.items():
             setattr(self, f"_{name}", value)
+        self._ocsp_explicit: frozenset[str] = frozenset()
 
         self._heartbeat_task = None
         is_kwargs_empty = not connection_init_kwargs
@@ -666,6 +679,7 @@ class SnowflakeConnection(SnowflakeConnectionSync):
                 DeprecationWarning,
                 stacklevel=2,
             )
+            self._insecure_mode = connection_init_kwargs["insecure_mode"]
 
             if (
                 "disable_ocsp_checks" in connection_init_kwargs
@@ -709,7 +723,11 @@ class SnowflakeConnection(SnowflakeConnectionSync):
         self, sql: str, request_id: uuid.UUID
     ) -> dict[str, bool | None]:
         """Cancels the query with the exact SQL query and requestId."""
-        logger.debug("_cancel_query sql=[%s], request_id=[%s]", sql, request_id)
+        logger.debug(
+            "_cancel_query sql=[%s], request_id=[%s]",
+            self._format_query_for_log(sql),
+            request_id,
+        )
         url_parameters = {REQUEST_ID: str(uuid.uuid4())}
 
         return await self.rest.request(
@@ -781,6 +799,42 @@ class SnowflakeConnection(SnowflakeConnectionSync):
                     connection=self,
                 )
             )
+
+    async def _log_connection_identifier_shape(self) -> None:
+        """Async counterpart to ``SnowflakeConnectionSync._log_connection_identifier_shape``.
+
+        The sync implementation reaches for ``self._log_telemetry`` directly,
+        which is overridden as an awaitable on the async class — so the sync
+        method's call to ``self._log_telemetry(...)`` would return an
+        unawaited coroutine here. This override mirrors the sync logic and
+        awaits the emission instead.
+
+        TODO(SNOW-3548350): remove with the telemetry emission
+        (target: 2026-11-30).
+        """
+        # See sync sibling for the strict (no ``strip``) semantics.
+        if os.environ.get(_DISABLE_CONNECTION_SHAPE_ENV, "").lower() == "true":
+            logger.debug(
+                "connection-identifier-shape telemetry disabled via %s",
+                _DISABLE_CONNECTION_SHAPE_ENV,
+            )
+            return
+        shape: ConnectionIdentifierShape | None = getattr(
+            self, "_connection_identifier_shape", None
+        )
+        if shape is None:
+            logger.debug(
+                "connection-identifier-shape telemetry skipped: shape not captured"
+            )
+            return
+        ts = get_time_millis()
+        await self._log_telemetry(
+            TelemetryData.from_telemetry_data_dict(
+                from_dict=build_shape_telemetry_message(shape),
+                timestamp=ts,
+                connection=self,
+            )
+        )
 
     async def _next_sequence_counter(self) -> int:
         """Gets next sequence counter. Used internally."""
@@ -1042,9 +1096,14 @@ class SnowflakeConnection(SnowflakeConnectionSync):
             ret["data"] = {}
         if _update_current_object:
             data = ret["data"]
-            if "finalDatabaseName" in data and data["finalDatabaseName"] is not None:
+            is_context_switch = sql.strip().upper().startswith("USE ")
+            if data.get("finalDatabaseName") is not None and (
+                self._database is not None or is_context_switch
+            ):
                 self._database = data["finalDatabaseName"]
-            if "finalSchemaName" in data and data["finalSchemaName"] is not None:
+            if data.get("finalSchemaName") is not None and (
+                self._schema is not None or is_context_switch
+            ):
                 self._schema = data["finalSchemaName"]
             if "finalWarehouseName" in data and data["finalWarehouseName"] is not None:
                 self._warehouse = data["finalWarehouseName"]
@@ -1063,6 +1122,20 @@ class SnowflakeConnection(SnowflakeConnectionSync):
     async def connect(self, **kwargs) -> None:
         """Establishes connection to Snowflake."""
         logger.debug("connect")
+        self._validate_min_tls_version()
+        # Validating the value here must not be read as enforcing it: the async
+        # stack builds its TLS contexts through aiohttp, which the connector's
+        # urllib3 interception never sees, so the floor is not applied to async
+        # handshakes. Say so rather than let a successful connect imply otherwise.
+        # Not raised, because the variable is process-wide -- failing here would
+        # break async connections in any process that set it for the sync path.
+        if os.environ.get(ENV_VAR_MIN_TLS_VERSION, "").strip():
+            logger.warning(
+                "%s is set but is not enforced on asynchronous connections; their "
+                "TLS handshakes may negotiate a lower version. Use a synchronous "
+                "connection where the minimum must be guaranteed.",
+                ENV_VAR_MIN_TLS_VERSION,
+            )
         if len(kwargs) > 0:
             self.__config(**kwargs)
         else:
@@ -1098,6 +1171,7 @@ class SnowflakeConnection(SnowflakeConnectionSync):
             await self.__open_connection()
         self._telemetry = TelemetryClient(self._rest)
         await self._log_telemetry_imported_packages()
+        await self._log_connection_identifier_shape()
 
     def cursor(self, cursor_class: type[CursorCls] = SnowflakeCursor) -> CursorCls:
         logger.debug("cursor")
@@ -1184,14 +1258,6 @@ class SnowflakeConnection(SnowflakeConnectionSync):
         if self.is_an_error(status):
             self._process_error_query_status(sf_qid, status_resp)
         return status
-
-    @staticmethod
-    async def setup_ocsp_privatelink(app, hostname) -> None:
-        hostname = hostname.lower()
-        async with SnowflakeConnection.OCSP_ENV_LOCK:
-            ocsp_cache_server = f"http://ocsp.{hostname}/ocsp_response_cache.json"
-            os.environ["SF_OCSP_RESPONSE_CACHE_SERVER_URL"] = ocsp_cache_server
-            logger.debug("OCSP Cache Server is updated: %s", ocsp_cache_server)
 
     async def rollback(self) -> None:
         """Rolls back the current transaction."""

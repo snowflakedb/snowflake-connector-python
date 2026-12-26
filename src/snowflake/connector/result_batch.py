@@ -6,7 +6,7 @@ import json
 import time
 from base64 import b64decode
 from enum import Enum, unique
-from logging import getLogger
+from logging import Logger, getLogger
 from typing import TYPE_CHECKING, Any, Callable, Iterator, NamedTuple, Sequence
 
 from typing_extensions import Self
@@ -15,8 +15,18 @@ from .arrow_context import ArrowConverterContext
 from .backoff_policies import exponential_backoff
 from .compat import OK, UNAUTHORIZED, urlparse
 from .constants import FIELD_TYPES, IterUnit
-from .errorcode import ER_FAILED_TO_CONVERT_ROW_TO_PYTHON_TYPE, ER_NO_PYARROW
-from .errors import Error, InterfaceError, NotSupportedError, ProgrammingError
+from .errorcode import (
+    ER_FAILED_TO_CONVERT_ROW_TO_PYTHON_TYPE,
+    ER_INCOMPLETE_RESULT_CHUNK,
+    ER_NO_PYARROW,
+)
+from .errors import (
+    Error,
+    InterfaceError,
+    NotSupportedError,
+    OperationalError,
+    ProgrammingError,
+)
 from .network import (
     RetryRequest,
     get_http_retryable_error,
@@ -34,6 +44,152 @@ logger = getLogger(__name__)
 
 MAX_DOWNLOAD_RETRY = 10
 DOWNLOAD_TIMEOUT = 7  # seconds
+
+# SNOW-4109042: how many times to re-GET ``/queries/{qid}/result`` when the
+# inline first chunk of a successful query-request is empty/short.
+MAX_INLINE_RESULT_RETRY = 1
+
+# SNOW-4109042: how many times to re-download a remote result chunk whose body
+# holds fewer rows than the chunk's declared ``rowCount`` (truncated-but-valid
+# JSON/Arrow). Exhausted retries still raise via ``_check_rowcount``.
+MAX_INCOMPLETE_CHUNK_RETRY = 1
+
+
+def _s3_request_id_log_suffix(response: Response | None) -> str:
+    """Return a ``', S3 request id: ..., S3 extended request id: ...'`` log suffix, or ``''``.
+
+    S3 returns these trace headers (``x-amz-request-id`` / ``x-amz-id-2``) on every
+    response, including error responses, so surfacing them in the retry/failure logs
+    lets support correlate a failed chunk download with AWS-side records. Empty string
+    when no response arrived (pure network failure) or the headers are absent (non-S3
+    stage).
+    """
+    headers = getattr(response, "headers", None)
+    if headers is None or not hasattr(headers, "get"):
+        return ""
+    parts = []
+    for name, label in (
+        ("x-amz-request-id", "S3 request id"),
+        ("x-amz-id-2", "S3 extended request id"),
+    ):
+        value = headers.get(name)
+        if isinstance(value, str) and value:
+            parts.append(f"{label}: {value}")
+    return f", {', '.join(parts)}" if parts else ""
+
+
+def _chunk_url_for_log(url: str | None) -> str:
+    """Host and path of a result-chunk URL.
+
+    Presigned chunk URLs carry the credential in the query string.
+    """
+    if not url:
+        return "<unknown>"
+    parsed = urlparse(url)
+    host = parsed.hostname
+    if not host:
+        return "<unknown>"
+    port = f":{parsed.port}" if parsed.port else ""
+    return f"{host}{port}{parsed.path}"
+
+
+def _logged_download_error(error: BaseException) -> BaseException:
+    if isinstance(error, RetryRequest) and error.args:
+        inner = error.args[0]
+        if isinstance(inner, BaseException):
+            return inner
+    return error
+
+
+def _log_chunk_download_failure(
+    log: Logger,
+    *,
+    batch_id: str,
+    attempt: int,
+    max_attempts: int,
+    sleep_timer: int | float | None,
+    error: BaseException,
+    chunk_url: str,
+    amz_request_id_suffix: str,
+    final: bool,
+) -> None:
+    logged = _logged_download_error(error)
+    safe_url = _chunk_url_for_log(chunk_url)
+    error_type = type(logged).__name__
+    if final:
+        log.error(
+            f"Failed to fetch the large result set batch {batch_id} after "
+            f"{max_attempts} attempts, giving up. error_type={error_type} "
+            f"url={safe_url}{amz_request_id_suffix}"
+        )
+        return
+    log.warning(
+        f"Failed to fetch the large result set batch {batch_id} for the "
+        f"{attempt} th time, backing off for {sleep_timer}s. "
+        f"error_type={error_type} url={safe_url}{amz_request_id_suffix}"
+    )
+
+
+def inline_first_chunk_rowcount(data: dict[str, Any]) -> int:
+    """Rows attributed to the inline first chunk: ``total`` minus remote chunk rowCounts.
+
+    Shared by ``create_batches_from_response`` and incompleteness detection.
+    A missing ``total`` is treated as 0, matching historical batch construction.
+    """
+    total = data.get("total", 0)
+    if total is None:
+        total = 0
+    first_chunk_len = int(total)
+    for chunk in data.get("chunks") or ():
+        first_chunk_len -= int(chunk.get("rowCount", 0))
+    return first_chunk_len
+
+
+def expected_inline_rowcount(data: dict[str, Any]) -> int | None:
+    """Rows the inline first chunk should hold, or ``None`` if ``total`` is unusable.
+
+    Unlike ``inline_first_chunk_rowcount``, a missing ``total`` is not treated as
+    zero: incompleteness detection must not invent a row promise.
+    """
+    if data.get("total") is None:
+        return None
+    try:
+        return inline_first_chunk_rowcount(data)
+    except (TypeError, ValueError):
+        return None
+
+
+def is_inline_result_incomplete(
+    data: dict[str, Any], query_result_format: str | None = None
+) -> bool:
+    """True when the inline first chunk is missing rows the server declared.
+
+    SNOW-4109042: GS can return HTTP 200 with a parseable body whose inline
+    ``rowset`` / ``rowsetBase64`` is empty while ``total`` still promises rows.
+    Callers re-fetch the finished query result before handing a ResultSet to
+    the application.
+
+    JSON uses ``len(rowset)`` (O(1)). Arrow only treats a missing/empty
+    ``rowsetBase64`` as incomplete so the execute hot path does not decode IPC.
+    A non-empty but short Arrow chunk is left to the batch rowcount check
+    (acceptable for the SNOW-4109042 GS cases, which were empty inline).
+    """
+    expected = expected_inline_rowcount(data)
+    if expected is None or expected <= 0:
+        return False
+    fmt = (query_result_format or data.get("queryResultFormat") or "json").lower()
+    if fmt == "json":
+        rowset = data.get("rowset")
+        if rowset is None:
+            return True
+        try:
+            actual = len(rowset)
+        except TypeError:
+            # Non-sequence rowset: skip recovery rather than fail the hot path.
+            return False
+        return actual < expected
+    return not data.get("rowsetBase64")
+
 
 if TYPE_CHECKING:  # pragma: no cover
     from pandas import DataFrame
@@ -136,8 +292,9 @@ def create_batches_from_response(
     column_converters: list[tuple[str, SnowflakeConverterType]] = []
     arrow_context: ArrowConverterContext | None = None
     rowtypes = data["rowtype"]
-    total_len: int = data.get("total", 0)
-    first_chunk_len = total_len
+    # Declared inline size. ArrowResultBatch.from_data uses it as rowcount;
+    # JSONResultBatch.from_data still takes len(rowset) and ignores this arg.
+    first_chunk_len = inline_first_chunk_rowcount(data)
     rest_of_chunks: list[ResultBatch] = []
     if _format == "json":
 
@@ -162,12 +319,19 @@ def create_batches_from_response(
             chunk_headers = {}
             for header_key, header_value in data["chunkHeaders"].items():
                 chunk_headers[header_key] = header_value
-                if "encryption" not in header_key:
-                    logger.debug(
-                        f"added chunk header: key={header_key}, value={header_value}"
-                    )
+                # SNOW-3675590: never log the value — chunk-header values can be
+                # secrets (SSE-C customer key). Log the header name plus
+                # non-sensitive value metadata only. Capture real headers via a
+                # proxy (drivers-usage PROXY=1) when debugging.
+                logger.debug(
+                    f"added chunk header: key={header_key} "
+                    f"value={SecretDetector.describe_value(header_value)}"
+                )
         elif qrmk is not None:
-            logger.debug(f"qrmk={SecretDetector.mask_secrets(qrmk)}")
+            # SNOW-3675590: never log the qrmk value — it is the AES-256 SSE-C
+            # result-encryption key. Log only its presence; do not route it
+            # through masking helpers as a substitute.
+            logger.debug("qrmk is present in the result response")
             chunk_headers[SSE_C_ALGORITHM] = SSE_C_AES
             chunk_headers[SSE_C_KEY] = qrmk
 
@@ -207,8 +371,6 @@ def create_batches_from_response(
                 )
                 for c in chunks
             ]
-    for c in rest_of_chunks:
-        first_chunk_len -= c.rowcount
     if _format == "json":
         first_chunk = JSONResultBatch.from_data(
             data.get("rowset"),
@@ -230,7 +392,12 @@ def create_batches_from_response(
             session_manager=cursor._connection._session_manager.clone(),
         )
     else:
-        logger.error(f"Don't know how to construct ResultBatches from response: {data}")
+        # SNOW-3675590: log only the structural shape — the raw response can
+        # carry secrets, and this ERROR line is emitted regardless of DEBUG level.
+        logger.error(
+            "Don't know how to construct ResultBatches from response: "
+            f"format={_format!r}, shape={SecretDetector.describe_value(data)}"
+        )
         first_chunk = ArrowResultBatch.from_data(
             "",
             0,
@@ -354,6 +521,69 @@ class ResultBatch(abc.ABC):
         """
         return self.create_iter()
 
+    def _rowcount_matches(self, rows_read: int) -> bool:
+        """True when ``rows_read`` satisfies the server's rowcount promise.
+
+        A non-positive ``rowcount`` is no promise (e.g. a response without
+        ``total``), so any length is accepted.
+        """
+        return self.rowcount <= 0 or rows_read == self.rowcount
+
+    def _check_rowcount(self, rows_read: int) -> None:
+        """Rejects a chunk that holds fewer rows than the back-end promised.
+
+        SNOW-4109042: a short chunk otherwise just ends the iteration, which the
+        fetch methods report as a normal end of results, so callers silently get
+        an incomplete result set. This applies to the inline first chunk too: on
+        the Arrow path its ``rowcount`` is ``create_batches_from_response``
+        subtracting the back-end's per-chunk counts from the back-end's ``total``,
+        so it is server metadata, and an empty ``rowsetBase64`` reads as a clean
+        end of stream. Callers that can re-download (remote chunks) retry before
+        raising; see ``MAX_INCOMPLETE_CHUNK_RETRY``.
+        """
+        if self._rowcount_matches(rows_read):
+            return
+        raise Error.errorhandler_make_exception(
+            OperationalError,
+            {
+                "msg": (
+                    f"Incomplete result: result batch {self.id} holds {rows_read} "
+                    f"row(s) but the server reported {self.rowcount}."
+                ),
+                "errno": ER_INCOMPLETE_RESULT_CHUNK,
+            },
+        )
+
+    def _log_incomplete_chunk_retry(self, rows_read: int, retries_left: int) -> None:
+        logger.warning(
+            "Incomplete result batch %s holds %s row(s) but the server reported "
+            "%s; re-downloading (%s retry(s) left)",
+            self.id,
+            rows_read,
+            self.rowcount,
+            retries_left,
+        )
+
+    def _iter_checked_rows(
+        self, rows: Iterator[dict | Exception] | Iterator[tuple | Exception]
+    ) -> Iterator[dict | Exception] | Iterator[tuple | Exception]:
+        """Wraps ``rows`` so the chunk's row count is checked once it is exhausted.
+
+        SNOW-4109042: the check lives past the last ``yield`` on purpose. A caller
+        that stops early -- ``fetchmany`` with a small size, ``break`` out of the
+        cursor, closing the cursor -- abandons the generator at a ``yield`` and
+        never reaches it, so only a chunk that really ran out is verified.
+        """
+
+        def counting_iter():
+            rows_read = 0
+            for row in rows:
+                rows_read += 1
+                yield row
+            self._check_rowcount(rows_read)
+
+        return counting_iter()
+
     def _download(
         self, connection: SnowflakeConnection | None = None, **kwargs
     ) -> Response:
@@ -365,6 +595,8 @@ class ResultBatch(abc.ABC):
             else exponential_backoff()()
         )
         for retry in range(MAX_DOWNLOAD_RETRY):
+            amz_request_id_suffix = ""
+            chunk_url = ""
             try:
                 with TimerContextManager() as download_metric:
                     logger.debug(f"started downloading result batch id: {self.id}")
@@ -405,6 +637,7 @@ class ResultBatch(abc.ABC):
                         )
                         response = local_session_manager.get(**request_data)
 
+                    amz_request_id_suffix = _s3_request_id_log_suffix(response)
                     if response.status_code == OK:
                         logger.debug(
                             f"successfully downloaded result batch id: {self.id}"
@@ -423,16 +656,24 @@ class ResultBatch(abc.ABC):
                         raise_failed_request_error(None, chunk_url, "get", response)
 
             except (RetryRequest, Exception) as e:
-                if retry == MAX_DOWNLOAD_RETRY - 1:
+                final = retry == MAX_DOWNLOAD_RETRY - 1
+                if not final:
+                    sleep_timer = next(backoff)
+                _log_chunk_download_failure(
+                    logger,
+                    batch_id=self.id,
+                    attempt=retry + 1,
+                    max_attempts=MAX_DOWNLOAD_RETRY,
+                    sleep_timer=None if final else sleep_timer,
+                    error=e,
+                    chunk_url=chunk_url,
+                    amz_request_id_suffix=amz_request_id_suffix,
+                    final=final,
+                )
+                if final:
                     # Re-throw if we failed on the last retry
                     e = e.args[0] if isinstance(e, RetryRequest) else e
                     raise e
-                sleep_timer = next(backoff)
-                logger.exception(
-                    f"Failed to fetch the large result set batch "
-                    f"{self.id} for the {retry + 1} th time, "
-                    f"backing off for {sleep_timer}s for the reason: '{e}'"
-                )
                 time.sleep(sleep_timer)
 
         self._metrics[DownloadMetrics.download.value] = (
@@ -622,9 +863,10 @@ class JSONResultBatch(ResultBatch):
     def __repr__(self) -> str:
         return f"JSONResultChunk({self.id})"
 
-    def _fetch_data(
+    def _fetch_data_iteration(
         self, connection: SnowflakeConnection | None = None, **kwargs
     ) -> list[dict | Exception] | list[tuple | Exception]:
+        """Download, load and parse this remote chunk once."""
         response = self._download(connection=connection)
         # Load data to a intermediate form
         logger.debug(f"started loading result batch id: {self.id}")
@@ -636,6 +878,27 @@ class JSONResultBatch(ResultBatch):
         with TimerContextManager() as parse_metric:
             parsed_data = self._parse(downloaded_data)
         self._metrics[DownloadMetrics.parse.value] = parse_metric.get_timing_millis()
+        return parsed_data
+
+    def _fetch_data(
+        self, connection: SnowflakeConnection | None = None, **kwargs
+    ) -> list[dict | Exception] | list[tuple | Exception]:
+        """Download this remote chunk, retrying if the body is short of rowcount.
+
+        SNOW-4109042: a truncated-but-valid chunk body used to yield fewer rows
+        than ``rowcount`` and look like EOF. Re-download before raising.
+        """
+        parsed_data: list[dict | Exception] | list[tuple | Exception] = []
+        for attempt in range(MAX_INCOMPLETE_CHUNK_RETRY + 1):
+            parsed_data = self._fetch_data_iteration(connection=connection, **kwargs)
+            if self._rowcount_matches(len(parsed_data)):
+                return parsed_data
+            if attempt < MAX_INCOMPLETE_CHUNK_RETRY:
+                self._log_incomplete_chunk_retry(
+                    len(parsed_data), MAX_INCOMPLETE_CHUNK_RETRY - attempt
+                )
+                continue
+            self._check_rowcount(len(parsed_data))
         return parsed_data
 
     def populate_data(
@@ -908,7 +1171,26 @@ class ArrowResultBatch(ResultBatch):
                     force_microsecond_precision=force_microsecond_precision,
                 )
         else:
-            return self._create_iter(iter_unit=iter_unit, connection=connection)
+            if self._local:
+                return self._iter_checked_rows(
+                    self._create_iter(iter_unit=iter_unit, connection=connection)
+                )
+            # Remote Arrow: materialize so a short chunk can be re-downloaded
+            # before any rows are handed to the caller (SNOW-4109042).
+            rows: list = []
+            for attempt in range(MAX_INCOMPLETE_CHUNK_RETRY + 1):
+                rows = list(
+                    self._create_iter(iter_unit=iter_unit, connection=connection)
+                )
+                if self._rowcount_matches(len(rows)):
+                    return iter(rows)
+                if attempt < MAX_INCOMPLETE_CHUNK_RETRY:
+                    self._log_incomplete_chunk_retry(
+                        len(rows), MAX_INCOMPLETE_CHUNK_RETRY - attempt
+                    )
+                    continue
+                self._check_rowcount(len(rows))
+            return iter(rows)
 
     def populate_data(
         self, connection: SnowflakeConnection | None = None, **kwargs

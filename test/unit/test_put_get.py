@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 from __future__ import annotations
 
+import os
 from os import chmod, path
 from unittest import mock
 from unittest.mock import patch
@@ -104,7 +105,6 @@ def test_get_empty_file(tmpdir):
     assert not sf_file_transfer_agent.result()["rowset"]
 
 
-@pytest.mark.skipolddriver
 def test_percentage(tmp_path):
     """Tests for ProgressPercentage classes."""
     from snowflake.connector.file_transfer_agent import percent
@@ -235,7 +235,16 @@ def test_iobound_limit(tmp_path):
         },
         iobound_tpe_limit=2,
     )
-    assert len(list(filter(lambda e: e.args == (3,), tpe.call_args_list))) == 2
+    # The IObound pools (preprocess + postprocess) are sized to one worker per
+    # file, capped by the host core count: min(num_files, os.cpu_count()).
+    # Derive the expectation from the real core count so the test verifies the
+    # actual behaviour on whatever machine runs it (3 on a >=3-core host, 2 on a
+    # 2-core host) instead of mocking os.cpu_count to a hypothetical value.
+    expected_iobound = min(3, os.cpu_count())
+    assert (
+        len(list(filter(lambda e: e.args == (expected_iobound,), tpe.call_args_list)))
+        == 2
+    )
     with mock.patch(
         "snowflake.connector.file_transfer_agent.ThreadPoolExecutor"
     ) as tpe:
@@ -251,8 +260,20 @@ def test_iobound_limit(tmp_path):
                     rest_client.execute()
                 except AttributeError:
                     pass
-    # 2 IObound TPEs should be created for 3 files limited to 2
-    assert len(list(filter(lambda e: e.args == (2,), tpe.call_args_list))) == 2
+    # 2 IObound TPEs should be created for 3 files, further capped by the
+    # explicit iobound_tpe_limit=2: min(min(num_files, os.cpu_count()), 2).
+    expected_iobound_limited = min(min(3, os.cpu_count()), 2)
+    assert (
+        len(
+            list(
+                filter(
+                    lambda e: e.args == (expected_iobound_limited,),
+                    tpe.call_args_list,
+                )
+            )
+        )
+        == 2
+    )
 
 
 def test_strip_stage_prefix_from_dst_file_name_for_download():
@@ -297,7 +318,6 @@ def test_strip_stage_prefix_from_dst_file_name_for_download():
 
 # The server DoP cap is newly introduced and therefore should not be tested in
 # old drivers.
-@pytest.mark.skipolddriver
 def test_server_dop_cap(tmp_path):
     file1 = tmp_path / "file1"
     file2 = tmp_path / "file2"
@@ -432,7 +452,6 @@ def _setup_test_for_reraise_file_transfer_work_fn_error(tmp_path, reraise_param_
 
 # Skip for old drivers because the connection config of
 # reraise_error_in_file_transfer_work_function is newly introduced.
-@pytest.mark.skipolddriver
 def test_python_reraise_file_transfer_work_fn_error_as_is(tmp_path):
     """Tests that when reraise_error_in_file_transfer_work_function config is True,
     exceptions are reraised immediately without continuing execution after transfer().
@@ -459,7 +478,6 @@ def test_python_reraise_file_transfer_work_fn_error_as_is(tmp_path):
 
 # Skip for old drivers because the connection config of
 # reraise_error_in_file_transfer_work_function is newly introduced.
-@pytest.mark.skipolddriver
 def test_python_not_reraise_file_transfer_work_fn_error_as_is(tmp_path):
     """Tests that when reraise_error_in_file_transfer_work_function config is False (default),
     where exceptions are stored in file metadata but execution continues.

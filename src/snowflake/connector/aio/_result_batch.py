@@ -32,7 +32,12 @@ from snowflake.connector.result_batch import DownloadMetrics
 from snowflake.connector.result_batch import JSONResultBatch as JSONResultBatchSync
 from snowflake.connector.result_batch import RemoteChunkInfo
 from snowflake.connector.result_batch import ResultBatch as ResultBatchSync
-from snowflake.connector.result_batch import _create_nanoarrow_iterator
+from snowflake.connector.result_batch import (
+    _create_nanoarrow_iterator,
+    _log_chunk_download_failure,
+    _s3_request_id_log_suffix,
+    inline_first_chunk_rowcount,
+)
 from snowflake.connector.secret_detector import SecretDetector
 
 if TYPE_CHECKING:
@@ -60,8 +65,7 @@ def create_batches_from_response(
     column_converters: list[tuple[str, SnowflakeConverterType]] = []
     arrow_context: ArrowConverterContext | None = None
     rowtypes = data["rowtype"]
-    total_len: int = data.get("total", 0)
-    first_chunk_len = total_len
+    first_chunk_len = inline_first_chunk_rowcount(data)
     rest_of_chunks: list[ResultBatch] = []
     if _format == "json":
 
@@ -86,12 +90,19 @@ def create_batches_from_response(
             chunk_headers = {}
             for header_key, header_value in data["chunkHeaders"].items():
                 chunk_headers[header_key] = header_value
-                if "encryption" not in header_key:
-                    logger.debug(
-                        f"added chunk header: key={header_key}, value={header_value}"
-                    )
+                # SNOW-3675590: never log the value — chunk-header values can be
+                # secrets (SSE-C customer key). Log the header name plus
+                # non-sensitive value metadata only. Capture real headers via a
+                # proxy (drivers-usage PROXY=1) when debugging.
+                logger.debug(
+                    f"added chunk header: key={header_key} "
+                    f"value={SecretDetector.describe_value(header_value)}"
+                )
         elif qrmk is not None:
-            logger.debug(f"qrmk={SecretDetector.mask_secrets(qrmk)}")
+            # SNOW-3675590: never log the qrmk value — it is the AES-256 SSE-C
+            # result-encryption key. Log only its presence; do not route it
+            # through masking helpers as a substitute.
+            logger.debug("qrmk is present in the result response")
             chunk_headers[SSE_C_ALGORITHM] = SSE_C_AES
             chunk_headers[SSE_C_KEY] = qrmk
 
@@ -131,8 +142,6 @@ def create_batches_from_response(
                 )
                 for c in chunks
             ]
-    for c in rest_of_chunks:
-        first_chunk_len -= c.rowcount
     if _format == "json":
         first_chunk = JSONResultBatch.from_data(
             data.get("rowset"),
@@ -154,7 +163,12 @@ def create_batches_from_response(
             session_manager=cursor._connection._session_manager.clone(),
         )
     else:
-        logger.error(f"Don't know how to construct ResultBatches from response: {data}")
+        # SNOW-3675590: log only the structural shape — the raw response can
+        # carry secrets, and this ERROR line is emitted regardless of DEBUG level.
+        logger.error(
+            "Don't know how to construct ResultBatches from response: "
+            f"format={_format!r}, shape={SecretDetector.describe_value(data)}"
+        )
         first_chunk = ArrowResultBatch.from_data(
             "",
             0,
@@ -220,6 +234,8 @@ class ResultBatch(ResultBatchSync):
 
         content, encoding = None, None
         for retry in range(max(MAX_DOWNLOAD_RETRY, 1)):
+            amz_request_id_suffix = ""
+            chunk_url = ""
             try:
 
                 async with TimerContextManager() as download_metric:
@@ -272,6 +288,7 @@ class ResultBatch(ResultBatchSync):
                         ) as session:
                             response, content, encoding = await download_chunk(session)
 
+                    amz_request_id_suffix = _s3_request_id_log_suffix(response)
                     if response.status == OK:
                         break
                     # Raise error here to correctly go in to exception clause
@@ -286,16 +303,24 @@ class ResultBatch(ResultBatchSync):
                         raise_failed_request_error(None, chunk_url, "get", response)
 
             except (RetryRequest, Exception) as e:
-                if retry == MAX_DOWNLOAD_RETRY - 1:
+                final = retry == MAX_DOWNLOAD_RETRY - 1
+                if not final:
+                    sleep_timer = next(backoff)
+                _log_chunk_download_failure(
+                    logger,
+                    batch_id=self.id,
+                    attempt=retry + 1,
+                    max_attempts=MAX_DOWNLOAD_RETRY,
+                    sleep_timer=None if final else sleep_timer,
+                    error=e,
+                    chunk_url=chunk_url,
+                    amz_request_id_suffix=amz_request_id_suffix,
+                    final=final,
+                )
+                if final:
                     # Re-throw if we failed on the last retry
                     e = e.args[0] if isinstance(e, RetryRequest) else e
                     raise e
-                sleep_timer = next(backoff)
-                logger.exception(
-                    f"Failed to fetch the large result set batch "
-                    f"{self.id} for the {retry + 1} th time, "
-                    f"backing off for {sleep_timer}s for the reason: '{e}'"
-                )
                 await asyncio.sleep(sleep_timer)
 
         self._metrics[DownloadMetrics.download.value] = (
@@ -321,6 +346,7 @@ class JSONResultBatch(ResultBatch, JSONResultBatchSync):
         async with TimerContextManager() as parse_metric:
             parsed_data = self._parse(downloaded_data)
         self._metrics[DownloadMetrics.parse.value] = parse_metric.get_timing_millis()
+        self._check_rowcount(len(parsed_data))
         return iter(parsed_data)
 
     async def _load(self, content: bytes, encoding: str) -> list:
@@ -439,4 +465,6 @@ class ArrowResultBatch(ResultBatch, ArrowResultBatchSync):
             else:
                 return await self._get_arrow_iter(connection=connection)
         else:
-            return await self._create_iter(iter_unit=iter_unit, connection=connection)
+            return self._iter_checked_rows(
+                await self._create_iter(iter_unit=iter_unit, connection=connection)
+            )

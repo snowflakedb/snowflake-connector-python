@@ -12,6 +12,7 @@ repos:
             (?x)^(
                 src/snowflake/connector/nanoarrow_cpp/ArrowIterator/flatcc/.*\.h|
                 src/snowflake/connector/nanoarrow_cpp/ArrowIterator/nanoarrow_ipc.c|
+                ci/mirroring/mirroring.md|
             )$
     -   id: end-of-file-fixer
         exclude: >
@@ -19,6 +20,7 @@ repos:
                 license_header.txt|
                 src/snowflake/connector/nanoarrow_cpp/ArrowIterator/flatcc/.*\.h|
                 \.github/workflows/generated_.*|
+                ci/mirroring.*|
             )$
     -   id: check-yaml
         exclude: >
@@ -127,6 +129,7 @@ repos:
         - id: black
           args:
               - --safe
+              - --force-exclude=ci/mirroring/scripts/prepare_import_paths\.py
           language_version: python3
 - repo: https://github.com/pre-commit/mirrors-clang-format
   rev: v19.1.3

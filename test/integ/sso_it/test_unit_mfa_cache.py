@@ -21,7 +21,6 @@ except ImportError:
 
 
 # Although this is an unit test, we put it under test/integ/sso, since it needs keyring package installed
-@pytest.mark.skipolddriver
 @patch("snowflake.connector.network.SnowflakeRestful._post_request")
 def test_mfa_cache(mockSnowflakeRestfulPostRequest):
     """Connects with (username, pwd, mfa) mock."""
@@ -121,7 +120,13 @@ def test_mfa_cache(mockSnowflakeRestfulPostRequest):
         from snowflake.connector.token_cache import TokenCache, TokenKey, TokenType
 
         TokenCache.make().remove(
-            TokenKey(conn_cfg["host"], conn_cfg["user"], TokenType.MFA_TOKEN)
+            TokenKey(
+                token_type=TokenType.MFA_TOKEN,
+                idp=conn_cfg["host"],
+                snowflake=conn_cfg["host"],
+                username=conn_cfg["user"],
+                role="",
+            )
         )
 
         # first connection, no mfa token cache

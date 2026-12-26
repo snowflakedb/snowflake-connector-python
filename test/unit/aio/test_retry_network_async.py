@@ -46,9 +46,6 @@ from snowflake.connector.errors import (
 from snowflake.connector.network import STATUS_TO_EXCEPTION, RetryRequest
 from snowflake.connector.vendored.requests.exceptions import SSLError
 
-pytestmark = pytest.mark.skipolddriver
-
-
 # Module and class path constants for easier refactoring
 ASYNC_SESSION_MANAGER_MODULE = "snowflake.connector.aio._session_manager"
 ASYNC_SESSION_MANAGER = f"{ASYNC_SESSION_MANAGER_MODULE}.SessionManager"
@@ -510,8 +507,8 @@ async def test_sslerror_with_econnreset_retries():
         await rest._request_exec(session=session, **default_parameters)
 
 
-async def test_sslerror_without_econnreset_does_not_retry():
-    """Test that SSLError without ECONNRESET does not retry but raises OperationalError."""
+async def test_sslerror_without_econnreset_or_unexpected_eof_does_not_retry():
+    """Test that an SSLError with neither ECONNRESET nor 'Unexpected EOF' does not retry but raises OperationalError."""
     connection = mock_connection()
     connection.errorhandler = Error.default_errorhandler
     rest = SnowflakeRestful(
@@ -535,6 +532,34 @@ async def test_sslerror_without_econnreset_does_not_retry():
 
     # This should raise OperationalError, not RetryRequest
     with pytest.raises(OperationalError):
+        await rest._request_exec(session=session, **default_parameters)
+
+
+async def test_sslerror_with_unexpected_eof_retries():
+    """Test that SSLError with 'Unexpected EOF' raises RetryRequest."""
+    connection = mock_connection()
+    connection.errorhandler = Error.default_errorhandler
+    rest = SnowflakeRestful(
+        host="testaccount.snowflakecomputing.com",
+        port=443,
+        connection=connection,
+    )
+
+    default_parameters = {
+        "method": "POST",
+        "full_url": "https://testaccount.snowflakecomputing.com/",
+        "headers": {},
+        "data": '{"code": 12345}',
+        "token": None,
+    }
+
+    unexpected_eof_ssl_error = ClientSSLError(
+        MagicMock(), SSLError("bad handshake: SysCallError(-1, 'Unexpected EOF')")
+    )
+    session = MagicMock()
+    session.request = Mock(side_effect=unexpected_eof_ssl_error)
+
+    with pytest.raises(RetryRequest, match="Unexpected EOF"):
         await rest._request_exec(session=session, **default_parameters)
 
 

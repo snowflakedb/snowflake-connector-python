@@ -44,7 +44,7 @@ class SnowflakeSSLConnector(aiohttp.TCPConnector):
     def __init__(
         self,
         *args,
-        snowflake_ocsp_mode: OCSPMode = OCSPMode.FAIL_OPEN,
+        snowflake_ocsp_mode: OCSPMode = OCSPMode.DISABLE_OCSP_CHECKS,
         session_manager: SessionManager | None = None,
         **kwargs,
     ):
@@ -55,15 +55,6 @@ class SnowflakeSSLConnector(aiohttp.TCPConnector):
             )
             session_manager = SessionManagerFactory.get_manager()
         self._session_manager = session_manager
-        if self._snowflake_ocsp_mode == OCSPMode.FAIL_OPEN and sys.version_info < (
-            3,
-            10,
-        ):
-            raise RuntimeError(
-                "Async Snowflake Python Connector requires Python 3.10+ for OCSP validation related features. "
-                "Please open a feature request issue in github if your want to use Python 3.9 or lower: "
-                "https://github.com/snowflakedb/snowflake-connector-python/issues/new/choose."
-            )
 
         super().__init__(*args, **kwargs)
 
@@ -148,7 +139,7 @@ class AioHttpConfig(BaseHttpConfig):
     """Trust environment variables for proxy configuration (HTTP_PROXY, HTTPS_PROXY, NO_PROXY).
     Required for proxy support set by proxy.set_proxies() in connection initialization."""
 
-    snowflake_ocsp_mode: OCSPMode = OCSPMode.FAIL_OPEN
+    snowflake_ocsp_mode: OCSPMode = OCSPMode.DISABLE_OCSP_CHECKS
     """OCSP validation mode obtained from connection._ocsp_mode()."""
 
     def get_connector(

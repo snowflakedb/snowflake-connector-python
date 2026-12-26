@@ -35,7 +35,11 @@ from typing import (
 
 from typing_extensions import Self
 
-from snowflake.connector.result_batch import create_batches_from_response
+from snowflake.connector.result_batch import (
+    MAX_INLINE_RESULT_RETRY,
+    create_batches_from_response,
+    is_inline_result_incomplete,
+)
 from snowflake.connector.result_set import ResultSet
 
 from . import compat
@@ -57,8 +61,11 @@ from .constants import (
     QueryStatus,
 )
 from .errorcode import (
+    ER_CONNECTION_IS_CLOSED,
     ER_CURSOR_IS_CLOSED,
     ER_FAILED_PROCESSING_PYFORMAT,
+    ER_FAILED_TO_CONNECT_TO_DB,
+    ER_FAILED_TO_RENEW_SESSION,
     ER_FAILED_TO_REWRITE_MULTI_ROW_INSERT,
     ER_INVALID_VALUE,
     ER_NO_ARROW_RESULT,
@@ -423,6 +430,9 @@ class SnowflakeCursorBase(abc.ABC, Generic[FetchRow]):
         )
 
         self._rownumber: int | None = None
+        # Statement and binds from before executemany inlines them into the SQL.
+        self._info_query_text: str | None = None
+        self._info_log_params: Any = None
 
         self.reset()
 
@@ -619,6 +629,8 @@ class SnowflakeCursorBase(abc.ABC, Generic[FetchRow]):
         _is_put_get=None,
         _no_retry: bool = False,
         dataframe_ast: str | None = None,
+        _log_params: Any = None,
+        _log_query: str | None = None,
     ) -> dict[str, Any]:
         del self.messages[:]
 
@@ -677,7 +689,12 @@ class SnowflakeCursorBase(abc.ABC, Generic[FetchRow]):
 
         logger.debug(f"Request id: {self._request_id}")
 
-        logger.debug("running query [%s]", self._format_query_for_log(query))
+        logger.debug("running query [%s]", self._format_query_for_log_lazy(query))
+        self._connection._log_query_at_info(
+            query if _log_query is None else _log_query,
+            _log_params,
+            log=logger,
+        )
         if _is_put_get is not None:
             # if told the query is PUT or GET, use the information
             self._is_file_transfer = _is_put_get
@@ -957,6 +974,10 @@ class SnowflakeCursorBase(abc.ABC, Generic[FetchRow]):
         """
         if _exec_async:
             _no_results = True
+        info_query_text = self._info_query_text
+        info_log_params = self._info_log_params
+        self._info_query_text = None
+        self._info_log_params = None
         logger.debug("executing SQL/command")
         if self.is_closed():
             Error.errorhandler_wrapper(
@@ -976,7 +997,7 @@ class SnowflakeCursorBase(abc.ABC, Generic[FetchRow]):
                 logger.warning("execute: no query is given to execute")
                 return None
 
-        logger.debug("query: [%s]", self._format_query_for_log(command))
+        logger.debug("query: [%s]", self._format_query_for_log_lazy(command))
         _statement_params = _statement_params or dict()
         # If we need to add another parameter, please consider introducing a dict for all extra params
         # See discussion in https://github.com/snowflakedb/snowflake-connector-python/pull/1524#discussion_r1174061775
@@ -1028,7 +1049,19 @@ class SnowflakeCursorBase(abc.ABC, Generic[FetchRow]):
             )
             query = query1
 
-        ret = self._execute_helper(query, **kwargs)
+        if self._connection.log_query_parameters:
+            query_for_info = query
+        else:
+            query_for_info = command if info_query_text is None else info_query_text
+        log_params = kwargs.get("binding_params", params)
+        if log_params is None:
+            log_params = info_log_params
+        ret = self._execute_helper(
+            query,
+            _log_params=log_params,
+            _log_query=query_for_info,
+            **kwargs,
+        )
         self._sfqid = (
             ret["data"]["queryId"]
             if "data" in ret and "queryId" in ret["data"]
@@ -1099,12 +1132,18 @@ class SnowflakeCursorBase(abc.ABC, Generic[FetchRow]):
             if _exec_async:
                 self.connection._async_sfqids[self._sfqid] = None
             if _no_results:
+                # SNOW-4109042: skip recovery here. execute_async / _no_results
+                # returns before building a ResultSet; callers fetch rows later
+                # via query_result / get_results_from_sfqid, which re-GET and
+                # run the same incomplete-inline recovery.
                 self._total_rowcount = (
                     ret["data"]["total"]
                     if "data" in ret and "total" in ret["data"]
                     else -1
                 )
                 return data
+            if self._is_inline_chunk_incomplete(data):
+                data = self._refetch(data)
             self._init_result_and_meta(data)
         else:
             self._total_rowcount = (
@@ -1185,11 +1224,85 @@ class SnowflakeCursorBase(abc.ABC, Generic[FetchRow]):
     def _format_query_for_log(self, query: str) -> str:
         return self._connection._format_query_for_log(query)
 
+    def _format_query_for_log_lazy(self, query: str):
+        return self._connection._format_query_for_log_lazy(query)
+
     def _is_dml(self, data: dict[Any, Any]) -> bool:
         return (
             "statementTypeId" in data
             and int(data["statementTypeId"]) in STATEMENT_TYPE_ID_DML_SET
         )
+
+    def _is_inline_chunk_incomplete(self, data: dict[Any, Any]) -> bool:
+        """Whether the inline first chunk is short of the server-declared size.
+
+        DML and file-transfer responses are ignored: their ``total`` is not a
+        promise about returned rows. Truncated HTTP JSON bodies are handled
+        separately in ``network.py``.
+        """
+        if (
+            not isinstance(data, dict)
+            or not self._sfqid
+            or self._is_dml(data)
+            or self.is_file_transfer
+        ):
+            return False
+        return is_inline_result_incomplete(data, data.get("queryResultFormat", "json"))
+
+    def _should_reraise_refetch_error(self, err: Error) -> bool:
+        """True when a recovery GET failure must surface, not become keep-original.
+
+        Transport / HTTP-retryable failures keep the truncated payload so the
+        existing ``252013`` drain checks still fire. Closed-connection, session
+        renew, and programming errors are the real failure and must not be
+        masked as an incomplete-result OperationalError later.
+        """
+        if isinstance(err, (ProgrammingError, InterfaceError)):
+            return True
+        return err.errno in (
+            ER_CONNECTION_IS_CLOSED,
+            ER_CURSOR_IS_CLOSED,
+            ER_FAILED_TO_CONNECT_TO_DB,
+            ER_FAILED_TO_RENEW_SESSION,
+        )
+
+    def _refetch(self, data: dict[Any, Any]) -> dict[Any, Any]:
+        """Re-GET ``/queries/{sfqid}/result`` while the inline first chunk is short.
+
+        Callers enter after detecting incompleteness, so the incomplete check
+        runs after each GET (exit when recovered, continue while short).
+        """
+        for attempt in range(MAX_INLINE_RESULT_RETRY):
+            logger.warning(
+                "Incomplete inline result chunk for sfqid=%s; "
+                "re-fetching query result (%s retry(s) left)",
+                self._sfqid,
+                MAX_INLINE_RESULT_RETRY - attempt,
+            )
+            url = f"/queries/{self._sfqid}/result"
+            try:
+                ret = self._connection.rest.request(url=url, method="get")
+            except Error as err:
+                if self._should_reraise_refetch_error(err):
+                    raise
+                logger.warning(
+                    "Re-fetch of query result for sfqid=%s failed; "
+                    "keeping the original response",
+                    self._sfqid,
+                    exc_info=True,
+                )
+                return data
+            if not ret.get("success") or not isinstance(ret.get("data"), dict):
+                logger.warning(
+                    "Re-fetch of query result for sfqid=%s did not succeed; "
+                    "keeping the original response",
+                    self._sfqid,
+                )
+                return data
+            data = ret["data"]
+            if not self._is_inline_chunk_incomplete(data):
+                return data
+        return data
 
     def _init_result_and_meta(self, data: dict[Any, Any]) -> None:
         is_dml = self._is_dml(data)
@@ -1218,6 +1331,10 @@ class SnowflakeCursorBase(abc.ABC, Generic[FetchRow]):
             self._connection.client_fetch_threads
             or self._connection.client_prefetch_threads,
             self._connection.client_fetch_use_mp,
+            # SNOW-4109042: a DML reuses "total" for the rows the statement
+            # affected, which says nothing about the rows in its result set, so
+            # only a query's total is a promise worth holding the back-end to.
+            total_row_count=None if is_dml else data.get("total"),
         )
         self._rownumber = -1
         self._result_state = ResultState.VALID
@@ -1316,6 +1433,8 @@ class SnowflakeCursorBase(abc.ABC, Generic[FetchRow]):
 
         if ret.get("success"):
             data = ret.get("data")
+            if self._is_inline_chunk_incomplete(data):
+                data = self._refetch(data)
             self._init_result_and_meta(data)
         else:
             logger.debug("failed")
@@ -1488,8 +1607,10 @@ class SnowflakeCursorBase(abc.ABC, Generic[FetchRow]):
                     values.append(
                         fmt % self._connection._process_params_pyformat(param, self)
                     )
-                command = command.replace(fmt, ",".join(values), 1)
-                self.execute(command, **kwargs)
+                inlined = command.replace(fmt, ",".join(values), 1)
+                self._info_query_text = command
+                self._info_log_params = seqparams
+                self.execute(inlined, **kwargs)
                 return self
             else:
                 logger.debug("bulk insert")
@@ -1546,12 +1667,15 @@ class SnowflakeCursorBase(abc.ABC, Generic[FetchRow]):
             if self._connection.is_pyformat and not kwargs.get(
                 "_force_qmark_paramstyle", False
             ):
+                placeholder = command * len(seqparams)
                 processed_queries = [
                     self._preprocess_pyformat_query(command, params)
                     for params in seqparams
                 ]
                 query = "".join(processed_queries)
                 params = None
+                self._info_query_text = placeholder
+                self._info_log_params = seqparams
             else:
                 query = command * len(seqparams)
                 params = [param for parameters in seqparams for param in parameters]
@@ -1581,22 +1705,25 @@ class SnowflakeCursorBase(abc.ABC, Generic[FetchRow]):
             self._result = iter(self._result_set)
             self._result_state = ResultState.VALID
 
-        try:
-            _next = next(self._result, None)
-            if isinstance(_next, Exception):
-                Error.errorhandler_wrapper_from_ready_exception(
-                    self._connection,
-                    self,
-                    _next,
-                )
-            if _next is not None:
-                self._rownumber += 1
-            return _next
-        except TypeError as err:
+        if self._result is None:
+            # SNOW-4109042: a missing result iterator is the only reason to report
+            # end-of-results here -- a cursor that was reset has no rows left to
+            # hand out. Errors raised while iterating a real result set must reach
+            # the caller instead of looking like a result set that ran out.
             if self._result_state == ResultState.DEFAULT:
-                raise err
-            else:
-                return None
+                raise TypeError("'NoneType' object is not an iterator")
+            return None
+
+        _next = next(self._result, None)
+        if isinstance(_next, Exception):
+            Error.errorhandler_wrapper_from_ready_exception(
+                self._connection,
+                self,
+                _next,
+            )
+        if _next is not None:
+            self._rownumber += 1
+        return _next
 
     def fetchmany(self, size: int | None = None) -> list[FetchRow]:
         """Fetches the number of specified rows."""
@@ -1701,7 +1828,11 @@ class SnowflakeCursorBase(abc.ABC, Generic[FetchRow]):
 
     def __cancel_query(self, query) -> None:
         if self._sequence_counter >= 0 and not self.is_closed():
-            logger.debug("canceled. %s, request_id: %s", query, self._request_id)
+            logger.debug(
+                "canceled. %s, request_id: %s",
+                self._format_query_for_log_lazy(query),
+                self._request_id,
+            )
             with self._lock_canceling:
                 self._connection._cancel_query(query, self._request_id)
 

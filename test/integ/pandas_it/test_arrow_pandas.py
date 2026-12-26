@@ -713,7 +713,6 @@ def test_timestampltz(conn_cnx, scale, timezone):
         finish(conn, table)
 
 
-@pytest.mark.skipolddriver
 @pytest.mark.skipif(
     not installed_pandas or no_arrow_iterator_ext,
     reason="arrow_iterator extension is not built, or pandas is missing.",
@@ -1145,7 +1144,7 @@ def test_query_resultscan_combos(conn_cnx, query_format, resultscan_format):
     "use_decimal,expected",
     [
         (False, numpy.float64),
-        pytest.param(True, decimal.Decimal, marks=pytest.mark.skipolddriver),
+        (True, decimal.Decimal),
     ],
 )
 def test_number_fetchall_retrieve_type(conn_cnx, use_decimal, expected):
@@ -1164,7 +1163,7 @@ def test_number_fetchall_retrieve_type(conn_cnx, use_decimal, expected):
             False,
             numpy.float64,
         ),
-        pytest.param(True, decimal.Decimal, marks=pytest.mark.skipolddriver),
+        (True, decimal.Decimal),
     ],
 )
 def test_number_fetchbatches_retrieve_type(conn_cnx, use_decimal: bool, expected: type):
@@ -1279,7 +1278,6 @@ def test_resultbatches_pandas_functionality(conn_cnx):
     assert numpy.array_equal(expected_df, final_df)
 
 
-@pytest.mark.skipolddriver
 @pytest.mark.skipif(
     not installed_pandas or no_arrow_iterator_ext,
     reason="arrow_iterator extension is not built, or pandas is missing. or no new telemetry defined - skipolddrive",
@@ -1521,10 +1519,13 @@ def assert_pandas_batch_types(
     assert batch.dtypes is not None
 
     pandas_dtypes = batch.dtypes
-    # pd.string is represented as an np.object
-    # np.dtype string is not the same as pd.string (python)
     for pandas_dtype, expected_type in zip(pandas_dtypes, expected_types):
-        assert_dtype_equal(pandas_dtype.type, numpy.dtype(expected_type).type)
+        actual_type = pandas_dtype.type
+        expected_numpy_type = numpy.dtype(expected_type).type
+        # pandas 3+ uses native str (not numpy.object_) as the type for string dtype
+        if actual_type is str and expected_numpy_type is numpy.object_:
+            continue
+        assert_dtype_equal(actual_type, expected_numpy_type)
 
 
 def test_pandas_dtypes(conn_cnx):
@@ -1626,7 +1627,13 @@ def test_fetch_with_pandas_nullable_types(conn_cnx):
         [pandas.Float64Dtype(), pandas.Float64Dtype(), pandas.Float64Dtype()],
         index=["1.0::FLOAT", "'NAN'::FLOAT", "NULL::FLOAT"],
     )
-    expected_df_to_string = """   1.0::FLOAT  'NAN'::FLOAT  NULL::FLOAT
+    # pandas 3+ coerces NaN to pd.NA in nullable Float64Dtype, so NaN and NULL both show as <NA>
+    _pandas_major = int(pandas.__version__.split(".")[0])
+    if _pandas_major >= 3:
+        expected_df_to_string = """   1.0::FLOAT  'NAN'::FLOAT  NULL::FLOAT
+0         1.0          <NA>         <NA>"""
+    else:
+        expected_df_to_string = """   1.0::FLOAT  'NAN'::FLOAT  NULL::FLOAT
 0         1.0           NaN         <NA>"""
     with conn_cnx() as cnx_table:
         # fetch dataframe with new arrow support

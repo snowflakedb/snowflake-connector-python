@@ -24,7 +24,6 @@ import pytest
 
 import snowflake.connector.aio
 from snowflake.connector import DatabaseError, OperationalError, ProgrammingError
-from snowflake.connector.aio import SnowflakeConnection
 from snowflake.connector.aio._description import CLIENT_NAME
 from snowflake.connector.compat import IS_WINDOWS
 from snowflake.connector.connection import DEFAULT_CLIENT_PREFETCH_THREADS
@@ -38,7 +37,8 @@ from snowflake.connector.errorcode import (
     ER_NOT_IMPLICITY_SNOWFLAKE_DATATYPE,
 )
 from snowflake.connector.errors import Error
-from snowflake.connector.network import APPLICATION_SNOWSQL, ReauthenticationRequest
+from snowflake.connector.network import ReauthenticationRequest
+from snowflake.connector.ocsp_snowflake import OCSPServer
 from snowflake.connector.sqlstate import SQLSTATE_FEATURE_NOT_SUPPORTED
 from snowflake.connector.telemetry import TelemetryField
 
@@ -114,7 +114,6 @@ async def test_with_config(conn_cnx):
             ), "Expected client_session_keep_alive=False when server default unknown"
 
 
-@pytest.mark.skipolddriver
 async def test_with_tokens(conn_cnx):
     """Creates a connection using session and master token."""
     try:
@@ -138,7 +137,6 @@ async def test_with_tokens(conn_cnx):
         pytest.fail("something failed", pytrace=False)
 
 
-@pytest.mark.skipolddriver
 async def test_with_tokens_expired(conn_cnx):
     """Creates a connection using session and master token."""
     try:
@@ -181,7 +179,6 @@ async def test_keep_alive_heartbeat_frequency(conn_cnx):
         assert cnx.client_session_keep_alive_heartbeat_frequency == 1000
 
 
-@pytest.mark.skipolddriver
 async def test_keep_alive_heartbeat_frequency_min(conn_cnx):
     """Tests heartbeat setting with custom frequency.
 
@@ -413,7 +410,6 @@ async def test_drop_create_user(conn_cnx, db_parameters):
 
 
 @pytest.mark.timeout(15)
-@pytest.mark.skipolddriver
 async def test_invalid_account_timeout(conn_cnx):
     with pytest.raises(HttpError):
         async with conn_cnx(
@@ -422,7 +418,9 @@ async def test_invalid_account_timeout(conn_cnx):
             pass
 
 
-@pytest.mark.timeout(20)
+# login_timeout stops new retries, but one backoff sleep (up to 16s) can
+# still run after that deadline. The pytest limit has to cover it.
+@pytest.mark.timeout(45)
 async def test_invalid_proxy(conn_cnx):
     http_proxy = os.environ.get("HTTP_PROXY")
     https_proxy = os.environ.get("HTTPS_PROXY")
@@ -453,8 +451,7 @@ async def test_invalid_proxy(conn_cnx):
             pass
 
 
-@pytest.mark.skipolddriver
-@pytest.mark.timeout(20)
+@pytest.mark.timeout(45)
 async def test_invalid_proxy_not_impacting_env_vars(conn_cnx):
     http_proxy = os.environ.get("HTTP_PROXY")
     https_proxy = os.environ.get("HTTPS_PROXY")
@@ -473,7 +470,6 @@ async def test_invalid_proxy_not_impacting_env_vars(conn_cnx):
 
 
 @pytest.mark.timeout(15)
-@pytest.mark.skipolddriver
 async def test_eu_connection(tmpdir):
     """Tests setting custom region.
 
@@ -501,7 +497,6 @@ async def test_eu_connection(tmpdir):
             pass
 
 
-@pytest.mark.skipolddriver
 async def test_us_west_connection(tmpdir):
     """Tests default region setting.
 
@@ -524,11 +519,31 @@ async def test_us_west_connection(tmpdir):
 
 
 @pytest.mark.timeout(60)
-async def test_privatelink(conn_cnx):
-    """Ensure the OCSP cache server URL is overridden if privatelink connection is used."""
-    try:
-        os.environ["SF_OCSP_FAIL_OPEN"] = "false"
-        os.environ["SF_OCSP_DO_RETRY"] = "false"
+async def test_privatelink(conn_cnx, monkeypatch):
+    """A PrivateLink host gets its own OCSP cache server URL.
+
+    The URL is derived per connection inside OCSPServer and is deliberately not
+    written to the process-global SF_OCSP_RESPONSE_CACHE_SERVER_URL environment
+    variable (SNOW-3675581), so connecting to a PrivateLink host must not change
+    the cache server any other connection in the process uses.
+
+    Every environment variable here is set through monkeypatch so it is restored
+    even if an assertion fails: a leaked SF_OCSP_FAIL_OPEN would disable
+    fail-open for every later test in this worker process.
+    """
+    monkeypatch.setenv("SF_OCSP_FAIL_OPEN", "false")
+    monkeypatch.setenv("SF_OCSP_DO_RETRY", "false")
+    monkeypatch.delenv("SF_OCSP_RESPONSE_CACHE_SERVER_URL", raising=False)
+
+    hostname = "testaccount.eu-central-1.privatelink.snowflakecomputing.com"
+    assert (
+        OCSPServer(hostname=hostname).CACHE_SERVER_URL
+        == "http://ocsp.testaccount.eu-central-1."
+        "privatelink.snowflakecomputing.com/"
+        "ocsp_response_cache.json"
+    )
+
+    with pytest.raises(OperationalError):
         async with snowflake.connector.aio.SnowflakeConnection(
             account="testaccount",
             user="testuser",
@@ -537,23 +552,16 @@ async def test_privatelink(conn_cnx):
             login_timeout=5,
         ):
             pass
-        pytest.fail("should not make connection")
-    except OperationalError:
-        ocsp_url = os.getenv("SF_OCSP_RESPONSE_CACHE_SERVER_URL")
-        assert ocsp_url is not None, "OCSP URL should not be None"
-        assert (
-            ocsp_url == "http://ocsp.testaccount.eu-central-1."
-            "privatelink.snowflakecomputing.com/"
-            "ocsp_response_cache.json"
-        )
+
+    # The PrivateLink connection attempt must not have touched the environment.
+    ocsp_url = os.getenv("SF_OCSP_RESPONSE_CACHE_SERVER_URL")
+    assert ocsp_url is None, f"OCSP URL should be None: {ocsp_url}"
 
     async with conn_cnx(timezone="UTC") as cnx:
         assert cnx, "invalid cnx"
 
     ocsp_url = os.getenv("SF_OCSP_RESPONSE_CACHE_SERVER_URL")
     assert ocsp_url is None, f"OCSP URL should be None: {ocsp_url}"
-    del os.environ["SF_OCSP_DO_RETRY"]
-    del os.environ["SF_OCSP_FAIL_OPEN"]
 
 
 async def test_disable_request_pooling(conn_cnx):
@@ -562,103 +570,81 @@ async def test_disable_request_pooling(conn_cnx):
         assert cnx.disable_request_pooling
 
 
-async def test_privatelink_ocsp_url_creation():
+async def test_privatelink_ocsp_url_creation(monkeypatch):
+    monkeypatch.delenv("SF_OCSP_RESPONSE_CACHE_SERVER_URL", raising=False)
     hostname = "testaccount.us-east-1.privatelink.snowflakecomputing.com"
-    await SnowflakeConnection.setup_ocsp_privatelink(APPLICATION_SNOWSQL, hostname)
 
-    ocsp_cache_server = os.getenv("SF_OCSP_RESPONSE_CACHE_SERVER_URL", None)
     assert (
-        ocsp_cache_server
+        OCSPServer(hostname=hostname).CACHE_SERVER_URL
         == "http://ocsp.testaccount.us-east-1.privatelink.snowflakecomputing.com/ocsp_response_cache.json"
     )
 
-    del os.environ["SF_OCSP_RESPONSE_CACHE_SERVER_URL"]
-
-    await SnowflakeConnection.setup_ocsp_privatelink(CLIENT_NAME, hostname)
-    ocsp_cache_server = os.getenv("SF_OCSP_RESPONSE_CACHE_SERVER_URL", None)
-    assert (
-        ocsp_cache_server
-        == "http://ocsp.testaccount.us-east-1.privatelink.snowflakecomputing.com/ocsp_response_cache.json"
-    )
+    # The derived URL is per OCSPServer instance, not process-global state.
+    assert os.getenv("SF_OCSP_RESPONSE_CACHE_SERVER_URL") is None
 
 
-async def test_privatelink_ocsp_url_concurrent():
+async def test_privatelink_ocsp_url_operator_override_wins(monkeypatch):
+    """An operator-set SF_OCSP_RESPONSE_CACHE_SERVER_URL takes precedence over
+    the derived PrivateLink URL (SNOW-3675581, restoring the SNOW-70884 contract).
+    """
+    operator_url = "http://ocsp.operator.example/ocsp_response_cache.json"
+    monkeypatch.setenv("SF_OCSP_RESPONSE_CACHE_SERVER_URL", operator_url)
+
+    hostname = "testaccount.us-east-1.privatelink.snowflakecomputing.com"
+    assert OCSPServer(hostname=hostname).CACHE_SERVER_URL == operator_url
+
+
+async def test_privatelink_ocsp_url_concurrent(monkeypatch):
+    monkeypatch.delenv("SF_OCSP_RESPONSE_CACHE_SERVER_URL", raising=False)
     bucket = queue.Queue()
 
     hostname = "testaccount.us-east-1.privatelink.snowflakecomputing.com"
     expectation = "http://ocsp.testaccount.us-east-1.privatelink.snowflakecomputing.com/ocsp_response_cache.json"
-    task = []
-
-    for _ in range(15):
-        task.append(
-            asyncio.create_task(
-                ExecPrivatelinkAsyncTask(
-                    bucket, hostname, expectation, CLIENT_NAME
-                ).run()
-            )
+    task = [
+        asyncio.create_task(
+            ExecPrivatelinkAsyncTask(bucket, hostname, expectation).run()
         )
+        for _ in range(15)
+    ]
 
     await asyncio.gather(*task)
     assert bucket.qsize() == 15
-    for _ in range(15):
-        if bucket.get() != "Success":
-            raise AssertionError()
+    results = [bucket.get() for _ in range(15)]
+    assert results == ["Success"] * 15, results
 
-    if os.getenv("SF_OCSP_RESPONSE_CACHE_SERVER_URL", None) is not None:
-        del os.environ["SF_OCSP_RESPONSE_CACHE_SERVER_URL"]
-
-
-async def test_privatelink_ocsp_url_concurrent_snowsql():
-    bucket = queue.Queue()
-
-    hostname = "testaccount.us-east-1.privatelink.snowflakecomputing.com"
-    expectation = "http://ocsp.testaccount.us-east-1.privatelink.snowflakecomputing.com/ocsp_response_cache.json"
-    task = []
-
-    for _ in range(15):
-        task.append(
-            asyncio.create_task(
-                ExecPrivatelinkAsyncTask(
-                    bucket, hostname, expectation, APPLICATION_SNOWSQL
-                ).run()
-            )
-        )
-
-    await asyncio.gather(*task)
-    assert bucket.qsize() == 15
-    for _ in range(15):
-        if bucket.get() != "Success":
-            raise AssertionError()
+    # Concurrent derivation must not have leaked into the environment either.
+    assert os.getenv("SF_OCSP_RESPONSE_CACHE_SERVER_URL") is None
 
 
-@pytest.mark.skipolddriver
-async def test_uppercase_privatelink_ocsp_url_creation():
+async def test_uppercase_privatelink_ocsp_url_creation(monkeypatch):
+    monkeypatch.delenv("SF_OCSP_RESPONSE_CACHE_SERVER_URL", raising=False)
     account = "TESTACCOUNT.US-EAST-1.PRIVATELINK"
     hostname = account + ".snowflakecomputing.com"
 
-    await SnowflakeConnection.setup_ocsp_privatelink(CLIENT_NAME, hostname)
-    ocsp_cache_server = os.getenv("SF_OCSP_RESPONSE_CACHE_SERVER_URL", None)
     assert (
-        ocsp_cache_server
+        OCSPServer(hostname=hostname).CACHE_SERVER_URL
         == "http://ocsp.testaccount.us-east-1.privatelink.snowflakecomputing.com/ocsp_response_cache.json"
     )
 
 
 class ExecPrivatelinkAsyncTask:
-    def __init__(self, bucket, hostname, expectation, client_name):
+    def __init__(self, bucket, hostname, expectation):
         self.bucket = bucket
         self.hostname = hostname
         self.expectation = expectation
-        self.client_name = client_name
 
     async def run(self):
-        await SnowflakeConnection.setup_ocsp_privatelink(
-            self.client_name, self.hostname
-        )
-        ocsp_cache_server = os.getenv("SF_OCSP_RESPONSE_CACHE_SERVER_URL", None)
-        if ocsp_cache_server is not None and ocsp_cache_server != self.expectation:
-            print(f"Got {ocsp_cache_server} Expected {self.expectation}")
-            self.bucket.put("Fail")
+        try:
+            ocsp_cache_server = OCSPServer(hostname=self.hostname).CACHE_SERVER_URL
+        except Exception as e:
+            # Never let the task die silently: a short bucket would surface as an
+            # unrelated qsize assertion failure in the gathering test.
+            self.bucket.put(f"Error: {e!r}")
+            return
+        if ocsp_cache_server != self.expectation:
+            self.bucket.put(
+                f"Fail: got {ocsp_cache_server} expected {self.expectation}"
+            )
         else:
             self.bucket.put("Success")
 
@@ -733,7 +719,6 @@ async def test_dashed_url_account_name(db_parameters):
             )
 
 
-@pytest.mark.skipolddriver
 @pytest.mark.parametrize(
     "name,value,exc_warn",
     [
@@ -810,7 +795,6 @@ async def test_invalid_connection_parameters_only_warns(conn_cnx):
             )
 
 
-@pytest.mark.skipolddriver
 async def test_region_deprecation(conn_cnx):
     """Tests whether region raises a deprecation warning."""
     async with conn_cnx() as conn:
@@ -903,7 +887,6 @@ async def test_empty_response(conn_cnx, resp):
             assert await conn.cmd_query("select 1", 0, uuid4()) == {"data": {}}
 
 
-@pytest.mark.skipolddriver
 async def test_authenticate_error(conn_cnx, caplog):
     """Test Reauthenticate error handling while authenticating."""
     # The docs say unsafe should make this test work, but
@@ -916,14 +899,14 @@ async def test_authenticate_error(conn_cnx, caplog):
         caplog.set_level(logging.DEBUG, "snowflake.connector")
         with pytest.raises(ReauthenticationRequest):
             await conn.authenticate_with_retry(mock_auth)
+        # Default log masking matches the "token <value>" shape in this line.
         assert (
             "snowflake.connector.aio._connection",
             logging.DEBUG,
-            "ID token expired. Reauthenticating...: None",
+            "ID token **** Reauthenticating...: None",
         ) in caplog.record_tuples
 
 
-@pytest.mark.skipolddriver
 async def test_process_qmark_params_error(conn_cnx):
     """Tests errors thrown in _process_params_qmarks."""
     sql = "select 1;"
@@ -960,7 +943,6 @@ async def test_process_qmark_params_error(conn_cnx):
             assert pe.value.errno == ER_NOT_IMPLICITY_SNOWFLAKE_DATATYPE
 
 
-@pytest.mark.skipolddriver
 async def test_process_param_dict_error(conn_cnx):
     """Tests whether exceptions in __process_params_dict are handled correctly."""
     async with conn_cnx() as conn:
@@ -975,7 +957,6 @@ async def test_process_param_dict_error(conn_cnx):
             assert pe.errno == ER_FAILED_PROCESSING_PYFORMAT
 
 
-@pytest.mark.skipolddriver
 async def test_process_param_error(conn_cnx):
     """Tests whether exceptions in __process_params_dict are handled correctly."""
     async with conn_cnx() as conn:
@@ -990,9 +971,7 @@ async def test_process_param_error(conn_cnx):
             assert pe.errno == ER_FAILED_PROCESSING_PYFORMAT
 
 
-@pytest.mark.parametrize(
-    "auto_commit", [pytest.param(True, marks=pytest.mark.skipolddriver), False]
-)
+@pytest.mark.parametrize("auto_commit", [True, False])
 async def test_autocommit(conn_cnx, db_parameters, auto_commit):
     conn = snowflake.connector.aio.SnowflakeConnection(**db_parameters)
     with mock.patch.object(conn, "commit") as mocked_commit:
@@ -1005,7 +984,6 @@ async def test_autocommit(conn_cnx, db_parameters, auto_commit):
         assert mocked_commit.called
 
 
-@pytest.mark.skipolddriver
 async def test_client_prefetch_threads_setting(conn_cnx):
     """Tests whether client_prefetch_threads updated and is propagated to result set."""
     async with conn_cnx() as conn:
@@ -1032,7 +1010,6 @@ async def test_connection_gc(conn_cnx):
     assert conn_wref() is None
 
 
-@pytest.mark.skipolddriver
 async def test_connection_cant_be_reused(conn_cnx):
     row_count = 50_000
     async with conn_cnx() as conn:
@@ -1047,7 +1024,6 @@ async def test_connection_cant_be_reused(conn_cnx):
 
 
 @pytest.mark.external
-@pytest.mark.skipolddriver
 async def test_ocsp_cache_working(conn_cnx):
     """Verifies that the OCSP cache is functioning.
 
@@ -1059,7 +1035,7 @@ async def test_ocsp_cache_working(conn_cnx):
         OCSP_RESPONSE_VALIDATION_CACHE.telemetry["hit"]
         + OCSP_RESPONSE_VALIDATION_CACHE.telemetry["miss"]
     )
-    async with conn_cnx() as cnx:
+    async with conn_cnx(ocsp_fail_open=True) as cnx:
         assert cnx
     assert (
         OCSP_RESPONSE_VALIDATION_CACHE.telemetry["hit"]
@@ -1068,7 +1044,6 @@ async def test_ocsp_cache_working(conn_cnx):
     )
 
 
-@pytest.mark.skipolddriver
 async def test_imported_packages_telemetry(conn_cnx, capture_sf_telemetry_async):
     # these imports are not used but for testing
     import html.parser  # noqa: F401
@@ -1139,7 +1114,6 @@ async def test_imported_packages_telemetry(conn_cnx, capture_sf_telemetry_async)
         assert len(telemetry_test.records) == 0
 
 
-@pytest.mark.skipolddriver
 async def test_disable_query_context_cache(conn_cnx) -> None:
     async with conn_cnx(disable_query_context_cache=True) as conn:
         # check that connector function correctly when query context
@@ -1150,7 +1124,6 @@ async def test_disable_query_context_cache(conn_cnx) -> None:
 
 
 @pytest.mark.aws
-@pytest.mark.skipolddriver
 async def test_qcc_updated_on_failed_query_with_hybrid_table(conn_cnx) -> None:
     """SNOW-3010877: QCC must be merged even when a query fails.
 
@@ -1199,7 +1172,6 @@ async def test_qcc_updated_on_failed_query_with_hybrid_table(conn_cnx) -> None:
 
 
 @pytest.mark.aws
-@pytest.mark.skipolddriver
 async def test_qcc_tracks_multi_database_hybrid_tables(conn_cnx) -> None:
     """Verify QCC grows as queries touch hybrid tables in different databases.
 
@@ -1282,7 +1254,6 @@ async def test_qcc_tracks_multi_database_hybrid_tables(conn_cnx) -> None:
                 await cur.execute(f"DROP DATABASE IF EXISTS {db}")
 
 
-@pytest.mark.skipolddriver
 @pytest.mark.parametrize("mode", ("file", "env"))
 @pytest.mark.parametrize("connection_name", ["default", "custom_connection_for_test"])
 async def test_connection_name_loading(
@@ -1320,7 +1291,6 @@ async def test_connection_name_loading(
         pytest.fail("something failed", pytrace=False)
 
 
-@pytest.mark.skipolddriver
 @pytest.mark.parametrize("connection_name", ["default", "custom_connection_for_test"])
 async def test_default_connection_name_loading(
     monkeypatch, db_parameters, connection_name
@@ -1349,7 +1319,6 @@ async def test_default_connection_name_loading(
         pytest.fail("something failed", pytrace=False)
 
 
-@pytest.mark.skipolddriver
 async def test_not_found_connection_name():
     connection_name = random_string(5)
     with pytest.raises(
@@ -1361,7 +1330,6 @@ async def test_not_found_connection_name():
         ).connect()
 
 
-@pytest.mark.skipolddriver
 async def test_server_session_keep_alive(conn_cnx):
     mock_delete_session = mock.MagicMock()
     async with conn_cnx(server_session_keep_alive=True) as conn:
@@ -1374,7 +1342,6 @@ async def test_server_session_keep_alive(conn_cnx):
     mock_delete_session.assert_called_once()
 
 
-@pytest.mark.skipolddriver
 @pytest.mark.parametrize("disable_ocsp_checks", [True, False, None])
 async def test_ocsp_mode_disable_ocsp_checks(
     conn_cnx, is_public_test, is_local_dev_setup, caplog, disable_ocsp_checks
@@ -1387,19 +1354,13 @@ async def test_ocsp_mode_disable_ocsp_checks(
     )
     async with conn_cnx(**kwargs) as conn, conn.cursor() as cur:
         assert await (await cur.execute("select 1")).fetchall() == [(1,)]
-        if disable_ocsp_checks is True:
-            assert "snowflake.connector.aio._ocsp_snowflake" not in caplog.text
-        else:
-            if is_public_test or is_local_dev_setup:
-                assert "snowflake.connector.aio._ocsp_snowflake" in caplog.text
-                assert (
-                    "This connection does not perform OCSP checks." not in caplog.text
-                )
-            else:
-                assert "snowflake.connector.aio._ocsp_snowflake" not in caplog.text
+        assert conn._ocsp_mode().name == "DISABLE_OCSP_CHECKS"
+        assert conn.disable_ocsp_checks is True
+        assert "snowflake.connector.aio._ocsp_snowflake" not in caplog.text
+        if is_public_test or is_local_dev_setup:
+            assert "This connection does not perform OCSP checks." in caplog.text
 
 
-@pytest.mark.skipolddriver
 async def test_ocsp_mode_insecure_mode(
     conn_cnx, is_public_test, is_local_dev_setup, caplog
 ):
@@ -1411,7 +1372,6 @@ async def test_ocsp_mode_insecure_mode(
             assert "This connection does not perform OCSP checks." in caplog.text
 
 
-@pytest.mark.skipolddriver
 async def test_ocsp_mode_insecure_mode_and_disable_ocsp_checks_match(
     conn_cnx, is_public_test, is_local_dev_setup, caplog
 ):
@@ -1430,7 +1390,6 @@ async def test_ocsp_mode_insecure_mode_and_disable_ocsp_checks_match(
             assert "This connection does not perform OCSP checks." in caplog.text
 
 
-@pytest.mark.skipolddriver
 async def test_ocsp_mode_insecure_mode_and_disable_ocsp_checks_mismatch_ocsp_disabled(
     conn_cnx, is_public_test, is_local_dev_setup, caplog
 ):
@@ -1449,13 +1408,14 @@ async def test_ocsp_mode_insecure_mode_and_disable_ocsp_checks_mismatch_ocsp_dis
             assert "This connection does not perform OCSP checks." in caplog.text
 
 
-@pytest.mark.skipolddriver
 async def test_ocsp_mode_insecure_mode_and_disable_ocsp_checks_mismatch_ocsp_enabled(
     conn_cnx, is_public_test, is_local_dev_setup, caplog
 ):
     caplog.set_level(logging.DEBUG, "snowflake.connector.aio._ocsp_snowflake")
     async with (
-        conn_cnx(insecure_mode=True, disable_ocsp_checks=False) as conn,
+        conn_cnx(
+            insecure_mode=True, disable_ocsp_checks=False, ocsp_fail_open=True
+        ) as conn,
         conn.cursor() as cur,
     ):
         assert await (await cur.execute("select 1")).fetchall() == [(1,)]
@@ -1470,8 +1430,38 @@ async def test_ocsp_mode_insecure_mode_and_disable_ocsp_checks_mismatch_ocsp_ena
             assert "snowflake.connector.aio._ocsp_snowflake" not in caplog.text
 
 
+@pytest.mark.parametrize(
+    "ocsp_fail_open,expected_mode", [(True, "FAIL_OPEN"), (False, "FAIL_CLOSED")]
+)
+async def test_ocsp_mode_opt_in_fail_open(
+    conn_cnx, is_public_test, is_local_dev_setup, caplog, ocsp_fail_open, expected_mode
+):
+    caplog.set_level(logging.DEBUG, "snowflake.connector.aio._ocsp_snowflake")
+    async with conn_cnx(ocsp_fail_open=ocsp_fail_open) as conn, conn.cursor() as cur:
+        assert await (await cur.execute("select 1")).fetchall() == [(1,)]
+        assert conn._ocsp_mode().name == expected_mode
+        assert conn.disable_ocsp_checks is False
+        if is_public_test or is_local_dev_setup:
+            assert "snowflake.connector.aio._ocsp_snowflake" in caplog.text
+            assert "This connection does not perform OCSP checks." not in caplog.text
+        else:
+            assert "snowflake.connector.aio._ocsp_snowflake" not in caplog.text
+
+
+async def test_ocsp_cache_filename_ignored_when_ocsp_off(conn_cnx, tmp_path, caplog):
+    caplog.set_level(logging.WARNING, "snowflake.connector.connection")
+    cache_file = tmp_path / "ocsp_cache.json"
+    async with (
+        conn_cnx(ocsp_response_cache_filename=str(cache_file)) as conn,
+        conn.cursor() as cur,
+    ):
+        assert await (await cur.execute("select 1")).fetchall() == [(1,)]
+        assert conn._ocsp_mode().name == "DISABLE_OCSP_CHECKS"
+        assert "ocsp_response_cache_filename" in caplog.text
+        assert "OCSP is disabled unless you opt in" in caplog.text
+
+
 # TODO (SNOW-2871292): uncomment when issues with ocsp revoked certs in tests are fixed (reapply #2559)
-# @pytest.mark.skipolddriver
 # async def test_root_certs_dict_lock_timeout_fail_open(conn_cnx):
 #     """Test OCSP root certificates lock timeout with fail-open mode and side effect mock."""
 #
@@ -1502,7 +1492,6 @@ async def test_ocsp_mode_insecure_mode_and_disable_ocsp_checks_mismatch_ocsp_ena
 #                 await conn.close()
 #
 #
-# @pytest.mark.skipolddriver
 # @pytest.mark.parametrize(
 #     "ocsp_fail_open,timeout_value,expected_timeout",
 #     [
@@ -1537,7 +1526,6 @@ async def test_ocsp_mode_insecure_mode_and_disable_ocsp_checks_mismatch_ocsp_ena
 #             await conn.close()
 #
 #
-# @pytest.mark.skipolddriver
 # @pytest.mark.parametrize(
 #     "config,expected_timeout",
 #     [
@@ -1559,7 +1547,6 @@ async def test_ocsp_mode_insecure_mode_and_disable_ocsp_checks_mismatch_ocsp_ena
 #             await conn.close()
 
 
-@pytest.mark.skipolddriver
 async def test_ocsp_mode_insecure_mode_deprecation_warning(conn_cnx):
     with warnings.catch_warnings(record=True) as w:
         warnings.simplefilter("ignore")
@@ -1574,7 +1561,6 @@ async def test_ocsp_mode_insecure_mode_deprecation_warning(conn_cnx):
             )
 
 
-@pytest.mark.skipolddriver
 def test_connection_atexit_close(db_parameters):
     """Basic Connection test without schema."""
     conn = snowflake.connector.aio.SnowflakeConnection(**db_parameters)
@@ -1588,7 +1574,6 @@ def test_connection_atexit_close(db_parameters):
     assert conn.is_closed()
 
 
-@pytest.mark.skipolddriver
 async def test_token_file_path(tmp_path, db_parameters):
     fake_token = "some token"
     token_file_path = tmp_path / "token"
@@ -1607,7 +1592,6 @@ async def test_token_file_path(tmp_path, db_parameters):
     assert conn._token == fake_token
 
 
-@pytest.mark.skipolddriver
 @pytest.mark.skipif(not RUNNING_ON_GH, reason="no ocsp in the environment")
 async def test_mock_non_existing_server(conn_cnx, caplog):
     from snowflake.connector.cache import SFDictCache
@@ -1627,7 +1611,7 @@ async def test_mock_non_existing_server(conn_cnx, caplog):
                     "snowflake.connector.ocsp_snowflake.OCSPCache.OCSP_RESPONSE_CACHE_FILE_NAME",
                     tmp.name,
                 ):
-                    async with conn_cnx():
+                    async with conn_cnx(ocsp_fail_open=True):
                         pass
         assert all(
             s in caplog.text
@@ -1639,16 +1623,15 @@ async def test_mock_non_existing_server(conn_cnx, caplog):
         )
 
 
-@pytest.mark.skipolddriver
 async def test_disable_telemetry(conn_cnx, caplog):
     # default behavior, closing connection, it will send telemetry
     with caplog.at_level(logging.DEBUG):
         async with conn_cnx() as conn:
             async with conn.cursor() as cur:
                 await (await cur.execute("select 1")).fetchall()
-            assert (
-                len(conn._telemetry._log_batch) == 3
-            )  # 3 events are `import package`, `fetch first`, `fetch last`
+            assert len(conn._telemetry._log_batch) == 4  # 4 events: import package,
+            # client_connection_identifier_shape (SNOW-3548350; remove with
+            # the emission, target 2026-11-30), fetch first, fetch last
 
     assert "POST /telemetry/send" in caplog.text
     caplog.clear()
@@ -1672,7 +1655,10 @@ async def test_disable_telemetry(conn_cnx, caplog):
     # test disable telemetry in the client
     with caplog.at_level(logging.DEBUG):
         async with conn_cnx() as conn:
-            assert conn.telemetry_enabled and len(conn._telemetry._log_batch) == 1
+            # Bumped from 1 to 2 by SNOW-3351450 (one extra event:
+            # client_connection_identifier_shape). Revert to 1 with the
+            # emission removal (SNOW-3548350, target 2026-11-30).
+            assert conn.telemetry_enabled and len(conn._telemetry._log_batch) == 2
             conn.telemetry_enabled = False
             async with conn.cursor() as cur:
                 await (await cur.execute("select 1")).fetchall()
@@ -1680,7 +1666,6 @@ async def test_disable_telemetry(conn_cnx, caplog):
     assert "POST /telemetry/send" not in caplog.text
 
 
-@pytest.mark.skipolddriver
 async def test_platform_detection_timeout(conn_cnx):
     """Tests platform detection timeout.
 
@@ -1690,7 +1675,6 @@ async def test_platform_detection_timeout(conn_cnx):
         assert cnx.platform_detection_timeout_seconds == 2.5
 
 
-@pytest.mark.skipolddriver
 async def test_conn_cnx_basic(conn_cnx):
     """Tests platform detection timeout.
 
@@ -1703,7 +1687,6 @@ async def test_conn_cnx_basic(conn_cnx):
             assert result[0][0] == 1
 
 
-@pytest.mark.skipolddriver
 async def test_conn_assigned_method(conn_cnx):
     conn = await snowflake.connector.aio.connect(
         **fill_conn_kwargs_for_tests("default")
@@ -1714,7 +1697,6 @@ async def test_conn_assigned_method(conn_cnx):
         assert result[0][0] == 1
 
 
-@pytest.mark.skipolddriver
 async def test_conn_assigned_class(conn_cnx):
     conn = snowflake.connector.aio.SnowflakeConnection(
         **fill_conn_kwargs_for_tests("default")
@@ -1726,7 +1708,6 @@ async def test_conn_assigned_class(conn_cnx):
         assert result[0][0] == 1
 
 
-@pytest.mark.skipolddriver
 async def test_conn_with_method(conn_cnx):
     async with snowflake.connector.aio.connect(
         **fill_conn_kwargs_for_tests("default")
@@ -1737,7 +1718,6 @@ async def test_conn_with_method(conn_cnx):
             assert result[0][0] == 1
 
 
-@pytest.mark.skipolddriver
 async def test_conn_with_class(conn_cnx):
     async with snowflake.connector.aio.SnowflakeConnection(
         **fill_conn_kwargs_for_tests("default")
@@ -1748,7 +1728,6 @@ async def test_conn_with_class(conn_cnx):
             assert result[0][0] == 1
 
 
-@pytest.mark.skipolddriver
 async def test_platform_detection_zero_timeout(conn_cnx):
     with (
         mock.patch(
@@ -1780,7 +1759,6 @@ async def test_platform_detection_zero_timeout(conn_cnx):
                 assert not has_gcp_identity.called
 
 
-@pytest.mark.skipolddriver
 async def test_is_valid(conn_cnx):
     """Tests whether connection and session validation happens."""
     async with conn_cnx() as conn:
@@ -1816,7 +1794,6 @@ async def test_no_auth_connection_negative_case():
     await conn.close()
 
 
-@pytest.mark.skipolddriver
 @pytest.mark.skipif(IS_WINDOWS, reason="chmod doesn't work on Windows")
 async def test_unsafe_skip_file_permissions_check_skips_config_permissions_check(
     db_parameters, tmp_path
@@ -1870,7 +1847,6 @@ async def test_unsafe_skip_file_permissions_check_skips_config_permissions_check
 
 
 # The property snowflake_version is newly introduced and therefore should not be tested on old drivers.
-@pytest.mark.skipolddriver
 async def test_snowflake_version():
     import re
 
@@ -1893,7 +1869,6 @@ async def test_snowflake_version():
     ), f"snowflake_version should match pattern 'x.y.z', but got '{await conn.snowflake_version}'"
 
 
-@pytest.mark.skipolddriver
 async def test_logs_size_during_basic_query_stays_unchanged(conn_cnx, caplog):
     """Test that the amount of bytes logged during normal select 1 flow is within acceptable range. Related to: SNOW-2268606"""
     caplog.set_level(logging.INFO, "snowflake.connector")
@@ -1943,7 +1918,6 @@ async def test_logs_size_during_basic_query_stays_unchanged(conn_cnx, caplog):
             )
 
 
-@pytest.mark.skipolddriver
 async def test_no_new_warnings_or_errors_on_successful_basic_select(conn_cnx, caplog):
     """Test that the number of warning/error log entries stays the same during successful basic select operations. Related to: SNOW-2268606"""
     caplog.set_level(logging.WARNING, "snowflake.connector")
@@ -1975,7 +1949,6 @@ async def test_no_new_warnings_or_errors_on_successful_basic_select(conn_cnx, ca
     )
 
 
-@pytest.mark.skipolddriver
 async def test_ctas_stats(conn_cnx):
     """Test that cursor.rowcount and cursor.stats work for CTAS operations."""
     async with conn_cnx() as conn:
@@ -1996,7 +1969,6 @@ async def test_ctas_stats(conn_cnx):
             assert cur.stats.num_dml_duplicates == 0
 
 
-@pytest.mark.skipolddriver
 async def test_create_view_stats(conn_cnx):
     """Test that cursor.stats returns None fields for VIEW operations."""
     async with conn_cnx() as conn:
@@ -2015,7 +1987,6 @@ async def test_create_view_stats(conn_cnx):
             assert cur.stats.num_dml_duplicates is None
 
 
-@pytest.mark.skipolddriver
 async def test_cvas_separate_cursors_stats(conn_cnx):
     """Test cursor.stats with CVAS in separate cursor from the one used for CTAS of the table."""
     async with conn_cnx() as conn:
@@ -2038,7 +2009,6 @@ async def test_cvas_separate_cursors_stats(conn_cnx):
             assert cur.stats.num_dml_duplicates is None
 
 
-@pytest.mark.skipolddriver
 async def test_cvas_one_cursor_stats(conn_cnx):
     """Test cursor.stats with CVAS in the same cursor - make sure it's cleaned up after usage."""
     async with conn_cnx() as conn:
@@ -2089,7 +2059,6 @@ def _assert_stats(actual_stats, expected_stats):
     ), f"Expected num_dml_duplicates={expected_stats.num_dml_duplicates}, got {actual_stats.num_dml_duplicates}"
 
 
-@pytest.mark.skipolddriver
 @pytest.mark.parametrize(
     "operation,setup_sql,test_sql,expected_stats",
     [
@@ -2263,7 +2232,6 @@ async def test_dml_stats_operations(
             _assert_stats(cur.stats, expected_stats)
 
 
-@pytest.mark.skipolddriver
 async def test_copy_into_stats_with_stage(conn_cnx, tmp_path):
     """Test cursor.stats for COPY INTO operations with actual stage files."""
     import csv
@@ -2304,7 +2272,6 @@ async def test_copy_into_stats_with_stage(conn_cnx, tmp_path):
             assert cur.stats.num_dml_duplicates == 0
 
 
-@pytest.mark.skipolddriver
 async def test_update_with_dml_duplicates(conn_cnx):
     """Test cursor.stats for UPDATE operations that generate numDmlDuplicates.
 
@@ -2349,7 +2316,6 @@ async def test_update_with_dml_duplicates(conn_cnx):
             )
 
 
-@pytest.mark.skipolddriver
 async def test_multi_table_insert_overwrite_stats(conn_cnx):
     """Test cursor.stats for multi-table INSERT OVERWRITE operations."""
     async with conn_cnx() as conn:
@@ -2396,7 +2362,6 @@ async def test_multi_table_insert_overwrite_stats(conn_cnx):
 
 
 @pytest.mark.xfail(reason="Multi-statements does not return stats field")
-@pytest.mark.skipolddriver
 async def test_multi_statement_in_one_execute(conn_cnx):
     """Test that stats reflect the last statement when multiple statements are in one execute."""
     async with conn_cnx(
@@ -2426,7 +2391,6 @@ async def test_multi_statement_in_one_execute(conn_cnx):
             )
 
 
-@pytest.mark.skipolddriver
 async def test_stats_reset_on_select(conn_cnx):
     """Test that stats are reset to None when executing SELECT queries."""
     async with conn_cnx() as conn:
@@ -2457,7 +2421,6 @@ async def test_stats_reset_on_select(conn_cnx):
             )
 
 
-@pytest.mark.skipolddriver
 async def test_truncate_stats(conn_cnx):
     """Test cursor.stats for TRUNCATE operations."""
     async with conn_cnx() as conn:
@@ -2479,7 +2442,6 @@ async def test_truncate_stats(conn_cnx):
             )
 
 
-@pytest.mark.skipolddriver
 async def test_empty_result_stats(conn_cnx):
     """Test cursor.stats for DML operations that affect zero rows."""
     async with conn_cnx() as conn:
@@ -2517,7 +2479,6 @@ async def test_empty_result_stats(conn_cnx):
             )
 
 
-@pytest.mark.skipolddriver
 @pytest.mark.xfail(
     reason="execute_async stats are not returned from monitoring endpoint yet"
 )
@@ -2604,7 +2565,6 @@ async def test_execute_async_stats(
             _assert_stats(cur.stats, expected_stats)
 
 
-@pytest.mark.skipolddriver
 @pytest.mark.xfail(
     reason="execute_async stats are not returned from monitoring endpoint yet"
 )

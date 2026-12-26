@@ -86,6 +86,9 @@ def extract_values_clause(sql: str) -> str | None:
 COMMENT_PATTERN_RE = re.compile(r"^\s*\-\-")
 EMPTY_LINE_RE = re.compile(r"^\s*$")
 
+# Prefixes that start a single-line comment running to the end of the line.
+INLINE_COMMENT_PREFIXES = ("--", "//")
+
 _logger = logging.getLogger(__name__)
 
 
@@ -212,7 +215,10 @@ def split_statements(
                     statement.append((line[col0 : col + 1], True))
                     col += 1
                     col0 = col
-                elif line[col:].startswith("--"):
+                elif (
+                    line[col:].startswith(INLINE_COMMENT_PREFIXES)
+                    and "://" not in line[col0 : col + 3]
+                ):
                     statement.append((line[col0:col], True))
                     if not remove_comments:
                         # keep the comment
@@ -221,9 +227,7 @@ def split_statements(
                         statement.append(("\n", True))
                     col = len_line + 1
                     col0 = col
-                elif line[col:].startswith("/*") and not line[col0:].startswith(
-                    "file://"
-                ):
+                elif line[col:].startswith("/*") and "://" not in line[col0 : col + 3]:
                     if not remove_comments:
                         statement.append((line[col0 : col + 2], False))
                     else:
@@ -325,6 +329,24 @@ def construct_hostname(region: str | None, account: str) -> str:
             top_level_domain = "cn"
         host = f"{account}.snowflakecomputing.{top_level_domain}"
     return host
+
+
+ACCOUNT_ID_VALIDATOR_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def is_valid_account_identifier(account: str) -> bool:
+    """Validate the Snowflake account identifier format.
+
+    The account identifier must be a single label (no dots or slashes) composed
+    only of ASCII letters, digits, underscores, or hyphens.
+    """
+    if not isinstance(account, str) or not account:
+        return False
+
+    if "/" in account or "\\" in account:
+        return False
+
+    return all(bool(ACCOUNT_ID_VALIDATOR_RE.fullmatch(p)) for p in account.split("."))
 
 
 def parse_account(account):

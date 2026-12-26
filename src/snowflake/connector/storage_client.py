@@ -23,11 +23,13 @@ from .constants import (
     ResultStatus,
 )
 from .encryption_util import EncryptionMetadata, SnowflakeEncryptionUtil
-from .errors import RequestExceedMaxRetryError
+from .errorcode import ER_FAILED_TO_REQUEST
+from .errors import NonRetryableTlsError, RequestExceedMaxRetryError
 from .file_util import SnowflakeFileUtil
 from .session_manager import SessionManager, SessionManagerFactory
 from .vendored import requests
 from .vendored.requests import ConnectionError, Timeout
+from .vendored.requests.exceptions import SSLError
 from .vendored.urllib3 import HTTPResponse
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -150,6 +152,10 @@ class SnowflakeStorageClient(ABC):
                 meta.src_stream or meta.intermediate_stream
             )
 
+    # Override in Azure
+    def _compute_content_md5(self) -> None:
+        return
+
     def encrypt(self) -> None:
         meta = self.meta
         logger.debug(f"encrypting file={meta.real_src_file_name}")
@@ -237,6 +243,7 @@ class SnowflakeStorageClient(ABC):
         else:
             self.data_file = meta.real_src_file_name
         logger.debug("finished preprocessing")
+        self._compute_content_md5()
         if meta.upload_size < meta.multipart_threshold or not self.chunked_transfer:
             self.num_of_chunks = 1
         else:
@@ -328,6 +335,25 @@ class SnowflakeStorageClient(ABC):
                     else:
                         return response
             except self.TRANSIENT_ERRORS as e:
+                # requests' SSLError subclasses ConnectionError, so a handshake
+                # failure lands here. Only genuinely transient ones may be retried:
+                # a protocol-version floor the peer cannot meet, an untrusted
+                # certificate or a hostname mismatch will fail identically on every
+                # attempt, and retrying to exhaustion replaces the diagnosis with
+                # "exceeding maximum retries". Mirrors the network layer's split.
+                # Local import avoids a circular dependency at module load time.
+                from .network import (
+                    is_econnreset_exception,
+                    is_unexpected_eof_exception,
+                )
+
+                if isinstance(e, SSLError) and not (
+                    is_econnreset_exception(e) or is_unexpected_eof_exception(e)
+                ):
+                    raise NonRetryableTlsError(
+                        msg=f"{verb} with url {url} failed with a non-retryable TLS error: {e}",
+                        errno=ER_FAILED_TO_REQUEST,
+                    ) from e
                 self.last_err_is_presigned_url = False
                 time.sleep(
                     min(
