@@ -45,9 +45,7 @@ requirements:
     - python_abi {{ python }}.* *_cp{{ py }}t
     {% endif %}
   run:
-    {% if py == 310 %}
-    - python >=3.10,<3.11.0a0
-    {% elif py == 311 %}
+    {% if py == 311 %}
     - python >=3.11,<3.12.0a0
     {% elif py == 312 %}
     - python >=3.12,<3.13.0a0
@@ -70,9 +68,9 @@ requirements:
     - packaging
     - charset-normalizer >=2,<4
     - idna >=3.7,<4
-    - certifi >=2024.7.4
+    - certifi >=2026.10.18
     - typing_extensions >=4.3,<5
-    - filelock >=3.5,<4
+    - filelock >=3.12,<5
     - sortedcontainers >=2.4.0
     - platformdirs >=2.6.0,<5.0.0
     - tomlkit

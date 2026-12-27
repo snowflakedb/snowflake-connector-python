@@ -1,13 +1,13 @@
 #!/bin/bash -e
 # Test Snowflake Python Connector in Docker
 # NOTES:
-#   - By default this script runs Python 3.10 tests, as these are installed in dev vms
-#   - To compile only a specific version(s) pass in versions like: `./test_docker.sh "3.10 3.11"`
+#   - By default this script runs Python 3.11 tests, as these are installed in dev vms
+#   - To compile only a specific version(s) pass in versions like: `./test_docker.sh "3.11 3.12"`
 
 set -o pipefail
 
 # In case this is ran from dev-vm
-PYTHON_ENV=${1:-3.10}
+PYTHON_ENV=${1:-3.11}
 
 # Set constants
 THIS_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
@@ -43,7 +43,6 @@ docker run --network=host \
     -e SF_PROJECT_ROOT \
     -e cloud_provider \
     -e JENKINS_HOME \
-    -e is_old_driver \
     -e GITHUB_ACTIONS \
     -e USE_PASSWORD=true \
     --mount type=bind,source="${CONNECTOR_DIR}",target=/home/user/snowflake-connector-python \

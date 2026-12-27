@@ -83,7 +83,6 @@ async def test_ok_response_download(mock_get):
     assert mock_get.call_count == 1 and content == "success"
 
 
-@pytest.mark.skipolddriver
 @pytest.mark.parametrize(
     "errcode,error_class",
     [
@@ -99,23 +98,87 @@ async def test_ok_response_download(mock_get):
         (555, OtherHTTPRetryableError),  # random 5xx error
     ],
 )
-async def test_retryable_response_download(errcode, error_class):
+async def test_retryable_response_download(errcode, error_class, caplog):
     """This test checks that responses which are deemed 'retryable' are handled correctly."""
     # retryable exceptions
+    amz_headers = {"x-amz-request-id": "test-req-id", "x-amz-id-2": "test-ext-id"}
     with mock.patch(
-        REQUEST_MODULE_PATH + ".get", side_effect=create_async_mock_response(errcode)
+        REQUEST_MODULE_PATH + ".get",
+        side_effect=create_async_mock_response(errcode, headers=amz_headers),
     ) as mock_get:
         # mock_get.return_value = create_async_mock_response(errcode)
 
         with mock.patch("asyncio.sleep", return_value=None):
-            with pytest.raises(error_class) as ex:
-                _ = await result_batch._download()
+            with caplog.at_level(
+                logging.WARNING, logger="snowflake.connector.aio._result_batch"
+            ):
+                with pytest.raises(error_class) as ex:
+                    _ = await result_batch._download()
             err_msg = ex.value.msg
             if isinstance(errcode, HTTPStatus):
                 assert str(errcode.value) in err_msg
             else:
                 assert str(errcode) in err_msg
         assert mock_get.call_count == MAX_DOWNLOAD_RETRY
+        batch_logs = [
+            r
+            for r in caplog.records
+            if r.name == "snowflake.connector.aio._result_batch"
+        ]
+        assert (
+            sum(r.levelno == logging.WARNING for r in batch_logs)
+            == MAX_DOWNLOAD_RETRY - 1
+        )
+        assert sum(r.levelno == logging.ERROR for r in batch_logs) == 1
+        # S3 trace headers are surfaced in every retry/failure log line (SNOW-4218352)
+        assert all(
+            "S3 request id: test-req-id" in r.getMessage()
+            and "S3 extended request id: test-ext-id" in r.getMessage()
+            for r in batch_logs
+        )
+
+
+async def test_download_retry_log_omits_presigned_query(caplog):
+    """Transport failures must not write the chunk URL query string."""
+    import aiohttp
+
+    signed_url = (
+        "https://acct.blob.core.windows.net/results/chunk-1"
+        "?sv=2024-11-04&sig=supersecretsignaturevalue&se=2099-01-01T00:00:00Z"
+    )
+    secret = "supersecretsignaturevalue"
+    batch = JSONResultBatch(100, None, MockRemoteChunkInfo(signed_url), [], [], True)
+    with mock.patch(
+        REQUEST_MODULE_PATH + ".get",
+        side_effect=aiohttp.ClientConnectionError(
+            f"Cannot connect to host {signed_url}"
+        ),
+    ) as mock_get:
+        with mock.patch("asyncio.sleep", return_value=None):
+            with caplog.at_level(
+                logging.WARNING, logger="snowflake.connector.aio._result_batch"
+            ):
+                with pytest.raises(aiohttp.ClientConnectionError):
+                    await batch._download()
+    assert mock_get.call_count == MAX_DOWNLOAD_RETRY
+    retry_logs = [
+        r
+        for r in caplog.records
+        if r.name == "snowflake.connector.aio._result_batch"
+        and r.levelno in (logging.WARNING, logging.ERROR)
+    ]
+    assert sum(r.levelno == logging.WARNING for r in retry_logs) == (
+        MAX_DOWNLOAD_RETRY - 1
+    )
+    assert sum(r.levelno == logging.ERROR for r in retry_logs) == 1
+    assert all(r.exc_info is None for r in retry_logs)
+    text = "\n".join(r.getMessage() for r in retry_logs)
+    assert secret not in text
+    assert "sig=" not in text
+    assert "sv=" not in text
+    assert "acct.blob.core.windows.net/results/chunk-1" in text
+    assert "error_type=ClientConnectionError" in text
+    assert "chunk-1" in text
 
 
 async def test_unauthorized_response_download():
@@ -150,24 +213,38 @@ async def test_non_200_response_download(status_code):
         assert mock_get.call_count == MAX_DOWNLOAD_RETRY
 
 
-async def test_retries_until_success():
+async def test_retries_until_success(caplog):
     with mock.patch(REQUEST_MODULE_PATH + ".get") as mock_get:
         error_codes = [BAD_REQUEST, UNAUTHORIZED, 201]
         # There is an OK added to the list of responses so that there is a success
         # and the retry loop ends.
+        amz_headers = {"x-amz-request-id": "test-req-id", "x-amz-id-2": "test-ext-id"}
         mock_responses = [
-            create_async_mock_response(code)("") for code in error_codes + [OK]
+            create_async_mock_response(code, headers=amz_headers)("")
+            for code in error_codes + [OK]
         ]
         mock_get.side_effect = mock_responses
 
         with mock.patch("asyncio.sleep", return_value=None):
-            res, _ = await result_batch._download()
+            with caplog.at_level(
+                logging.WARNING, logger="snowflake.connector.aio._result_batch"
+            ):
+                res, _ = await result_batch._download()
             assert res == "success"
         # call `get` once for each error and one last time when it succeeds
         assert mock_get.call_count == len(error_codes) + 1
+        batch_logs = [
+            r
+            for r in caplog.records
+            if r.name == "snowflake.connector.aio._result_batch"
+        ]
+        assert sum(r.levelno == logging.WARNING for r in batch_logs) == len(error_codes)
+        assert sum(r.levelno == logging.ERROR for r in batch_logs) == 0
+        warning_logs = [r for r in batch_logs if r.levelno == logging.WARNING]
+        assert warning_logs
+        assert all("S3 request id: test-req-id" in r.getMessage() for r in warning_logs)
 
 
-@pytest.mark.skipolddriver
 async def test_create_batches_does_not_log_chunk_header_values_async(caplog):
     """SNOW-3675590: async twin of test_result_batch.test_create_batches_does_not_log_chunk_header_values."""
     from snowflake.connector.aio._result_batch import create_batches_from_response
@@ -202,7 +279,6 @@ async def test_create_batches_does_not_log_chunk_header_values_async(caplog):
     assert secret_value not in logged
 
 
-@pytest.mark.skipolddriver
 async def test_create_batches_error_logs_shape_not_raw_response_async(caplog):
     """SNOW-3675590: async twin of test_result_batch.test_create_batches_error_logs_shape_not_raw_response."""
     from snowflake.connector.aio._result_batch import create_batches_from_response
@@ -226,7 +302,6 @@ async def test_create_batches_error_logs_shape_not_raw_response_async(caplog):
     assert secret_url not in logged
 
 
-@pytest.mark.skipolddriver
 async def test_create_batches_does_not_log_qrmk_value_async(caplog):
     """SNOW-3675590 (async): the bare-qrmk path must not log the key.
 
@@ -266,7 +341,6 @@ async def test_create_batches_does_not_log_qrmk_value_async(caplog):
     assert secret_qrmk not in logged
 
 
-@pytest.mark.skipolddriver
 @pytest.mark.timeout(20)
 async def test_qrmk_branch_does_not_log_qrmk_value_e2e_async(
     caplog,

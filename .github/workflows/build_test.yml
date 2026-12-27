@@ -73,7 +73,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: '3.10'
+          python-version: '3.11'
       - name: Display Python version
         run: python -c "import sys; import os; print(\"\n\".join(os.environ[\"PATH\"].split(os.pathsep))); print(sys.version); print(sys.executable);"
       - name: Upgrade setuptools, pip and wheel
@@ -197,7 +197,23 @@ jobs:
           java-package: 'jre'
       - name: Fetch Wiremock
         shell: bash
-        run: curl https://repo1.maven.org/maven2/org/wiremock/wiremock-standalone/3.11.0/wiremock-standalone-3.11.0.jar --output .wiremock/wiremock-standalone.jar
+        run: |
+          set -euo pipefail
+          jar=".wiremock/wiremock-standalone.jar"
+          url="https://repo1.maven.org/maven2/org/wiremock/wiremock-standalone/3.11.0/wiremock-standalone-3.11.0.jar"
+          # Maven Central sometimes returns a tiny successful body. curl then
+          # exits 0 and every Wiremock test fails on a corrupt jar.
+          for attempt in 1 2 3 4 5; do
+            rm -f "$jar"
+            if curl --fail --location --retry 3 --retry-delay 2 --output "$jar" "$url" \
+              && python -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).close()" "$jar"; then
+              exit 0
+            fi
+            echo "Wiremock jar download attempt ${attempt} did not produce a valid jar"
+            sleep $((attempt * 2))
+          done
+          echo "Failed to download a valid Wiremock jar"
+          exit 1
       - name: Setup parameters file
         shell: bash
         env:
@@ -252,54 +268,6 @@ jobs:
           path: |
             .tox/junit.*.xml
 
-  test-olddriver:
-    name: Old Driver Test ${{ matrix.os.download_name }}-${{ matrix.python-version }}-${{ matrix.cloud-provider }}
-    needs: lint
-    runs-on: ${{ matrix.os.image_name }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-         # Because old the version 3.0.2 of snowflake-connector-python depends on oscrypto which causes conflicts with higher versions of libssl
-         # TODO: It can be changed to ubuntu-latest, when python sf connector version in tox is above 3.4.0
-         - image_name: ubuntu-22.04
-           download_name: linux
-        python-version: ["3.10"]
-        cloud-provider: [aws]
-    steps:
-      - uses: actions/checkout@v7
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: ${{ matrix.python-version }}
-      - name: Display Python version
-        run: python -c "import sys; print(sys.version)"
-      - name: Setup parameters file
-        shell: bash
-        env:
-          PARAMETERS_SECRET: ${{ secrets.PARAMETERS_SECRET }}
-        run: |
-          gpg --quiet --batch --yes --decrypt --passphrase="$PARAMETERS_SECRET" \
-          .github/workflows/parameters/public/parameters_${{ matrix.cloud-provider }}.py.gpg > test/parameters.py
-      - name: Setup private key file
-        shell: bash
-        env:
-          PARAMETERS_SECRET: ${{ secrets.PARAMETERS_SECRET }}
-        run: |
-          gpg --quiet --batch --yes --decrypt --passphrase="$PARAMETERS_SECRET" \
-          .github/workflows/parameters/public/rsa_keys/rsa_key_python_${{ matrix.cloud-provider }}.p8.gpg > test/rsa_key_python_${{ matrix.cloud-provider }}.p8
-      - name: Upgrade setuptools, pip and wheel
-        run: python -m pip install -U setuptools pip wheel
-      - name: Install tox
-        run: python -m pip install tox>=4
-      - name: Run tests
-        run: python -m tox run -e olddriver
-        env:
-          PYTHON_VERSION: ${{ matrix.python-version }}
-          cloud_provider: ${{ matrix.cloud-provider }}
-          PYTEST_ADDOPTS: --color=yes --tb=short
-        shell: bash
-
   test-noarrowextension:
     name: No Arrow Extension Test ${{ matrix.os.download_name }}-${{ matrix.python-version }}-${{ matrix.cloud-provider }}
     needs: lint
@@ -310,7 +278,7 @@ jobs:
         os:
          - image_name: ubuntu-latest
            download_name: linux
-        python-version: ["3.10"]
+        python-version: ["3.11"]
         cloud-provider: [aws]
     steps:
       - uses: actions/checkout@v7
@@ -467,7 +435,7 @@ jobs:
            download_name: macosx_x86_64
          - image_name: windows-latest
            download_name: win_amd64
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.11", "3.12"]
         cloud-provider: [aws, azure, gcp]
     steps:
       - uses: actions/checkout@v7
@@ -485,7 +453,23 @@ jobs:
           java-package: 'jre'
       - name: Fetch Wiremock
         shell: bash
-        run: curl https://repo1.maven.org/maven2/org/wiremock/wiremock-standalone/3.11.0/wiremock-standalone-3.11.0.jar --output .wiremock/wiremock-standalone.jar
+        run: |
+          set -euo pipefail
+          jar=".wiremock/wiremock-standalone.jar"
+          url="https://repo1.maven.org/maven2/org/wiremock/wiremock-standalone/3.11.0/wiremock-standalone-3.11.0.jar"
+          # Maven Central sometimes returns a tiny successful body. curl then
+          # exits 0 and every Wiremock test fails on a corrupt jar.
+          for attempt in 1 2 3 4 5; do
+            rm -f "$jar"
+            if curl --fail --location --retry 3 --retry-delay 2 --output "$jar" "$url" \
+              && python -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).close()" "$jar"; then
+              exit 0
+            fi
+            echo "Wiremock jar download attempt ${attempt} did not produce a valid jar"
+            sleep $((attempt * 2))
+          done
+          echo "Failed to download a valid Wiremock jar"
+          exit 1
       - name: Setup parameters file
         shell: bash
         env:
@@ -612,7 +596,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: '3.10'
+          python-version: '3.11'
       - name: Display Python version
         run: python -c "import sys; print(sys.version)"
       - name: Upgrade setuptools and pip

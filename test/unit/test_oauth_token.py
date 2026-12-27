@@ -84,18 +84,20 @@ def webbrowser_mock() -> Mock:
 
 @pytest.fixture()
 def temp_cache():
+    from snowflake.connector.token_cache import build_cache_key
+
     class TemporaryCache(TokenCache):
         def __init__(self):
             self._cache = {}
 
         def store(self, key: TokenKey, token: str) -> None:
-            self._cache[(key.user, key.host, key.tokenType)] = token
+            self._cache[build_cache_key(key)] = token
 
         def retrieve(self, key: TokenKey) -> str:
-            return self._cache.get((key.user, key.host, key.tokenType))
+            return self._cache.get(build_cache_key(key))
 
         def remove(self, key: TokenKey) -> None:
-            self._cache.pop((key.user, key.host, key.tokenType))
+            self._cache.pop(build_cache_key(key), None)
 
     tmp_cache = TemporaryCache()
     with mock.patch(
@@ -130,7 +132,6 @@ def oauth_redirect_uri() -> str:
     return _oauth_redirect_uri()
 
 
-@pytest.mark.skipolddriver
 @patch("snowflake.connector.auth._http_server.AuthHttpServer.DEFAULT_TIMEOUT", 30)
 def test_oauth_code_successful_flow(
     wiremock_client: WiremockClient,
@@ -174,7 +175,6 @@ def test_oauth_code_successful_flow(
             cnx.close()
 
 
-@pytest.mark.skipolddriver
 @patch("snowflake.connector.auth._http_server.AuthHttpServer.DEFAULT_TIMEOUT", 30)
 def test_oauth_code_invalid_state(
     wiremock_client: WiremockClient,
@@ -211,7 +211,6 @@ def test_oauth_code_invalid_state(
     assert str(execinfo.value).endswith("State changed during OAuth process.")
 
 
-@pytest.mark.skipolddriver
 @patch("snowflake.connector.auth._http_server.AuthHttpServer.DEFAULT_TIMEOUT", 30)
 def test_oauth_code_scope_error(
     wiremock_client: WiremockClient,
@@ -248,7 +247,6 @@ def test_oauth_code_scope_error(
         )
 
 
-@pytest.mark.skipolddriver
 @patch("snowflake.connector.auth._http_server.AuthHttpServer.DEFAULT_TIMEOUT", 30)
 def test_oauth_code_token_request_error(
     wiremock_oauth_authorization_code_dir,
@@ -287,7 +285,6 @@ def test_oauth_code_token_request_error(
         )
 
 
-@pytest.mark.skipolddriver
 def test_oauth_code_browser_timeout(
     wiremock_client: WiremockClient,
     wiremock_oauth_authorization_code_dir,
@@ -327,7 +324,6 @@ def test_oauth_code_browser_timeout(
     )
 
 
-@pytest.mark.skipolddriver
 @patch("snowflake.connector.auth._http_server.AuthHttpServer.DEFAULT_TIMEOUT", 30)
 def test_oauth_code_custom_urls(
     wiremock_client: WiremockClient,
@@ -371,7 +367,6 @@ def test_oauth_code_custom_urls(
             cnx.close()
 
 
-@pytest.mark.skipolddriver
 @patch("snowflake.connector.auth._http_server.AuthHttpServer.DEFAULT_TIMEOUT", 30)
 def test_oauth_code_local_application_custom_urls_successful_flow(
     wiremock_client: WiremockClient,
@@ -416,7 +411,6 @@ def test_oauth_code_local_application_custom_urls_successful_flow(
             cnx.close()
 
 
-@pytest.mark.skipolddriver
 @patch("snowflake.connector.auth._http_server.AuthHttpServer.DEFAULT_TIMEOUT", 30)
 def test_oauth_code_successful_refresh_token_flow(
     wiremock_client: WiremockClient,
@@ -442,11 +436,20 @@ def test_oauth_code_successful_refresh_token_flow(
         wiremock_generic_mappings_dir / "snowflake_disconnect_successful.json"
     )
     user = "testUser"
+    token_request_url = f"http://{wiremock_client.wiremock_host}:{wiremock_client.wiremock_http_port}/oauth/token-request"
     access_token_key = TokenKey(
-        user, wiremock_client.wiremock_host, TokenType.OAUTH_ACCESS_TOKEN
+        token_type=TokenType.OAUTH_ACCESS_TOKEN,
+        idp=token_request_url,
+        snowflake=wiremock_client.wiremock_host,
+        username=user,
+        role="ANALYST",
     )
     refresh_token_key = TokenKey(
-        user, wiremock_client.wiremock_host, TokenType.OAUTH_REFRESH_TOKEN
+        token_type=TokenType.OAUTH_REFRESH_TOKEN,
+        idp=token_request_url,
+        snowflake=wiremock_client.wiremock_host,
+        username=user,
+        role="ANALYST",
     )
     temp_cache.store(access_token_key, "expired-access-token-123")
     temp_cache.store(refresh_token_key, "refresh-token-123")
@@ -458,7 +461,7 @@ def test_oauth_code_successful_refresh_token_flow(
         protocol="http",
         role="ANALYST",
         oauth_client_secret="testClientSecret",
-        oauth_token_request_url=f"http://{wiremock_client.wiremock_host}:{wiremock_client.wiremock_http_port}/oauth/token-request",
+        oauth_token_request_url=token_request_url,
         oauth_authorization_url=f"http://{wiremock_client.wiremock_host}:{wiremock_client.wiremock_http_port}/oauth/authorize",
         oauth_redirect_uri=oauth_redirect_uri,
         host=wiremock_client.wiremock_host,
@@ -475,7 +478,6 @@ def test_oauth_code_successful_refresh_token_flow(
     assert new_refresh_token == "refresh-token-123"
 
 
-@pytest.mark.skipolddriver
 @patch("snowflake.connector.auth._http_server.AuthHttpServer.DEFAULT_TIMEOUT", 30)
 def test_oauth_code_invalid_access_token_triggers_refresh(
     wiremock_client: WiremockClient,
@@ -507,11 +509,20 @@ def test_oauth_code_invalid_access_token_triggers_refresh(
         wiremock_generic_mappings_dir / "snowflake_disconnect_successful.json"
     )
     user = "testUser"
+    token_request_url = f"http://{wiremock_client.wiremock_host}:{wiremock_client.wiremock_http_port}/oauth/token-request"
     access_token_key = TokenKey(
-        user, wiremock_client.wiremock_host, TokenType.OAUTH_ACCESS_TOKEN
+        token_type=TokenType.OAUTH_ACCESS_TOKEN,
+        idp=token_request_url,
+        snowflake=wiremock_client.wiremock_host,
+        username=user,
+        role="ANALYST",
     )
     refresh_token_key = TokenKey(
-        user, wiremock_client.wiremock_host, TokenType.OAUTH_REFRESH_TOKEN
+        token_type=TokenType.OAUTH_REFRESH_TOKEN,
+        idp=token_request_url,
+        snowflake=wiremock_client.wiremock_host,
+        username=user,
+        role="ANALYST",
     )
     temp_cache.store(access_token_key, "expired-access-token-123")
     temp_cache.store(refresh_token_key, "refresh-token-123")
@@ -523,7 +534,7 @@ def test_oauth_code_invalid_access_token_triggers_refresh(
         protocol="http",
         role="ANALYST",
         oauth_client_secret="testClientSecret",
-        oauth_token_request_url=f"http://{wiremock_client.wiremock_host}:{wiremock_client.wiremock_http_port}/oauth/token-request",
+        oauth_token_request_url=token_request_url,
         oauth_authorization_url=f"http://{wiremock_client.wiremock_host}:{wiremock_client.wiremock_http_port}/oauth/authorize",
         oauth_redirect_uri=oauth_redirect_uri,
         host=wiremock_client.wiremock_host,
@@ -538,7 +549,6 @@ def test_oauth_code_invalid_access_token_triggers_refresh(
     assert temp_cache.retrieve(refresh_token_key) == "refresh-token-123"
 
 
-@pytest.mark.skipolddriver
 @patch("snowflake.connector.auth._http_server.AuthHttpServer.DEFAULT_TIMEOUT", 30)
 def test_oauth_code_proactive_refresh_without_cached_access_token(
     wiremock_client: WiremockClient,
@@ -564,11 +574,20 @@ def test_oauth_code_proactive_refresh_without_cached_access_token(
     )
 
     user = "testUser"
+    token_request_url = f"http://{wiremock_client.wiremock_host}:{wiremock_client.wiremock_http_port}/oauth/token-request"
     access_token_key = TokenKey(
-        user, wiremock_client.wiremock_host, TokenType.OAUTH_ACCESS_TOKEN
+        token_type=TokenType.OAUTH_ACCESS_TOKEN,
+        idp=token_request_url,
+        snowflake=wiremock_client.wiremock_host,
+        username=user,
+        role="ANALYST",
     )
     refresh_token_key = TokenKey(
-        user, wiremock_client.wiremock_host, TokenType.OAUTH_REFRESH_TOKEN
+        token_type=TokenType.OAUTH_REFRESH_TOKEN,
+        idp=token_request_url,
+        snowflake=wiremock_client.wiremock_host,
+        username=user,
+        role="ANALYST",
     )
     # Only a refresh token is cached - the access token is absent.
     temp_cache.store(refresh_token_key, "refresh-token-123")
@@ -593,7 +612,7 @@ def test_oauth_code_proactive_refresh_without_cached_access_token(
             protocol="http",
             role="ANALYST",
             oauth_client_secret="testClientSecret",
-            oauth_token_request_url=f"http://{wiremock_client.wiremock_host}:{wiremock_client.wiremock_http_port}/oauth/token-request",
+            oauth_token_request_url=token_request_url,
             oauth_authorization_url=f"http://{wiremock_client.wiremock_host}:{wiremock_client.wiremock_http_port}/oauth/authorize",
             oauth_redirect_uri=oauth_redirect_uri,
             host=wiremock_client.wiremock_host,
@@ -607,7 +626,6 @@ def test_oauth_code_proactive_refresh_without_cached_access_token(
     assert temp_cache.retrieve(access_token_key) == "access-token-123"
 
 
-@pytest.mark.skipolddriver
 @patch("snowflake.connector.auth._http_server.AuthHttpServer.DEFAULT_TIMEOUT", 30)
 def test_oauth_code_expired_refresh_token_flow(
     wiremock_client: WiremockClient,
@@ -643,11 +661,20 @@ def test_oauth_code_expired_refresh_token_flow(
     )
 
     user = "testUser"
+    token_request_url = f"http://{wiremock_client.wiremock_host}:{wiremock_client.wiremock_http_port}/oauth/token-request"
     access_token_key = TokenKey(
-        user, wiremock_client.wiremock_host, TokenType.OAUTH_ACCESS_TOKEN
+        token_type=TokenType.OAUTH_ACCESS_TOKEN,
+        idp=token_request_url,
+        snowflake=wiremock_client.wiremock_host,
+        username=user,
+        role="ANALYST",
     )
     refresh_token_key = TokenKey(
-        user, wiremock_client.wiremock_host, TokenType.OAUTH_REFRESH_TOKEN
+        token_type=TokenType.OAUTH_REFRESH_TOKEN,
+        idp=token_request_url,
+        snowflake=wiremock_client.wiremock_host,
+        username=user,
+        role="ANALYST",
     )
     temp_cache.store(access_token_key, "expired-access-token-123")
     temp_cache.store(refresh_token_key, "expired-refresh-token-123")
@@ -661,7 +688,7 @@ def test_oauth_code_expired_refresh_token_flow(
                 protocol="http",
                 role="ANALYST",
                 oauth_client_secret="testClientSecret",
-                oauth_token_request_url=f"http://{wiremock_client.wiremock_host}:{wiremock_client.wiremock_http_port}/oauth/token-request",
+                oauth_token_request_url=token_request_url,
                 oauth_authorization_url=f"http://{wiremock_client.wiremock_host}:{wiremock_client.wiremock_http_port}/oauth/authorize",
                 oauth_redirect_uri=oauth_redirect_uri,
                 host=wiremock_client.wiremock_host,
@@ -678,7 +705,6 @@ def test_oauth_code_expired_refresh_token_flow(
     assert new_refresh_token == "refresh-token-123"
 
 
-@pytest.mark.skipolddriver
 def test_client_creds_oauth_type():
     """Simple OAuth Client credentials type test."""
     auth = AuthByOauthCredentials(
@@ -696,7 +722,6 @@ def test_client_creds_oauth_type():
     )
 
 
-@pytest.mark.skipolddriver
 def test_client_creds_successful_flow(
     wiremock_client: WiremockClient,
     wiremock_oauth_client_creds_dir,
@@ -714,11 +739,20 @@ def test_client_creds_successful_flow(
         wiremock_generic_mappings_dir / "snowflake_disconnect_successful.json"
     )
     user = "testUser"
+    token_request_url = f"http://{wiremock_client.wiremock_host}:{wiremock_client.wiremock_http_port}/oauth/token-request"
     access_token_key = TokenKey(
-        user, wiremock_client.wiremock_host, TokenType.OAUTH_ACCESS_TOKEN
+        token_type=TokenType.OAUTH_ACCESS_TOKEN,
+        idp=token_request_url,
+        snowflake=wiremock_client.wiremock_host,
+        username=user,
+        role="ANALYST",
     )
     refresh_token_key = TokenKey(
-        user, wiremock_client.wiremock_host, TokenType.OAUTH_REFRESH_TOKEN
+        token_type=TokenType.OAUTH_REFRESH_TOKEN,
+        idp=token_request_url,
+        snowflake=wiremock_client.wiremock_host,
+        username=user,
+        role="ANALYST",
     )
     temp_cache.store(access_token_key, "unused-access-token-123")
     temp_cache.store(refresh_token_key, "unused-refresh-token-123")
@@ -731,7 +765,7 @@ def test_client_creds_successful_flow(
             account="testAccount",
             protocol="http",
             role="ANALYST",
-            oauth_token_request_url=f"http://{wiremock_client.wiremock_host}:{wiremock_client.wiremock_http_port}/oauth/token-request",
+            oauth_token_request_url=token_request_url,
             host=wiremock_client.wiremock_host,
             port=wiremock_client.wiremock_http_port,
             oauth_enable_refresh_tokens=True,
@@ -747,7 +781,6 @@ def test_client_creds_successful_flow(
     assert cached_refresh_token == "unused-refresh-token-123"
 
 
-@pytest.mark.skipolddriver
 def test_client_creds_token_request_error(
     wiremock_client: WiremockClient,
     wiremock_oauth_client_creds_dir,
@@ -785,7 +818,6 @@ def test_client_creds_token_request_error(
         )
 
 
-@pytest.mark.skipolddriver
 def test_client_creds_expired_refresh_token_flow(
     wiremock_client: WiremockClient,
     wiremock_oauth_refresh_token_dir,
@@ -812,11 +844,20 @@ def test_client_creds_expired_refresh_token_flow(
     )
 
     user = "testUser"
+    token_request_url = f"http://{wiremock_client.wiremock_host}:{wiremock_client.wiremock_http_port}/oauth/token-request"
     access_token_key = TokenKey(
-        user, wiremock_client.wiremock_host, TokenType.OAUTH_ACCESS_TOKEN
+        token_type=TokenType.OAUTH_ACCESS_TOKEN,
+        idp=token_request_url,
+        snowflake=wiremock_client.wiremock_host,
+        username=user,
+        role="ANALYST",
     )
     refresh_token_key = TokenKey(
-        user, wiremock_client.wiremock_host, TokenType.OAUTH_REFRESH_TOKEN
+        token_type=TokenType.OAUTH_REFRESH_TOKEN,
+        idp=token_request_url,
+        snowflake=wiremock_client.wiremock_host,
+        username=user,
+        role="ANALYST",
     )
     temp_cache.store(access_token_key, "expired-access-token-123")
     temp_cache.store(refresh_token_key, "expired-refresh-token-123")
@@ -828,7 +869,7 @@ def test_client_creds_expired_refresh_token_flow(
         protocol="http",
         role="ANALYST",
         oauth_client_secret="testClientSecret",
-        oauth_token_request_url=f"http://{wiremock_client.wiremock_host}:{wiremock_client.wiremock_http_port}/oauth/token-request",
+        oauth_token_request_url=token_request_url,
         host=wiremock_client.wiremock_host,
         port=wiremock_client.wiremock_http_port,
         oauth_enable_refresh_tokens=True,
@@ -843,7 +884,6 @@ def test_client_creds_expired_refresh_token_flow(
     assert cached_refresh_token == "expired-refresh-token-123"
 
 
-@pytest.mark.skipolddriver
 @pytest.mark.parametrize("proxy_method", ["explicit_args", "env_vars"])
 def test_client_credentials_flow_via_explicit_proxy(
     wiremock_oauth_client_creds_dir,
@@ -930,7 +970,6 @@ def test_client_credentials_flow_via_explicit_proxy(
     )
 
 
-@pytest.mark.skipolddriver
 @patch("snowflake.connector.auth._http_server.AuthHttpServer.DEFAULT_TIMEOUT", 30)
 def test_oauth_code_successful_flow_through_proxy(
     wiremock_oauth_authorization_code_dir,

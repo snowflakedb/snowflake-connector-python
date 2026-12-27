@@ -8,13 +8,6 @@ from cython.operator cimport dereference
 from libc.stdint cimport int64_t, uint8_t, uintptr_t
 from libcpp.vector cimport vector
 
-INSTALLED_PYARROW = False
-try:
-    import pyarrow
-    INSTALLED_PYARROW = True
-except ImportError:
-    pass
-
 from .constants import IterUnit
 from .errorcode import (
     ER_FAILED_TO_CONVERT_ROW_TO_PYTHON_TYPE,
@@ -211,7 +204,11 @@ cdef class PyArrowTableIterator(PyArrowIterator):
         object force_microsecond_precision=False,
     ):
         super().__init__(cursor, py_inputstream, arrow_context, use_dict_result, numpy, number_to_decimal, check_error_on_every_column, force_microsecond_precision)
-        if not INSTALLED_PYARROW:
+        # pyarrow is imported here rather than at module level because importing it is slow
+        # and this module is imported by `import snowflake.connector`.
+        try:
+            import pyarrow
+        except ImportError:
             raise Error.errorhandler_make_exception(
                 ProgrammingError,
                 {

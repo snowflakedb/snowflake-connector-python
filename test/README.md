@@ -21,7 +21,7 @@ We use `tox` version 4 to run test suites and other utilities.
 To run the most important tests, execute:
 
 ```shell
-tox -e "fix_lint,py39{,-pandas,-sso}"
+tox -e "fix_lint,py311{,-pandas,-sso}"
 ```
 
 **NOTE** Some integration tests may be sensitive to the cloud provider of the
@@ -37,10 +37,10 @@ is made.
 
 ### Running a single test
 
-Enter the tox environment you want (e.g. `py39`) and run `pytest` from there:
+Enter the tox environment you want (e.g. `py311`) and run `pytest` from there:
 
 ```shell
-. .tox/py39/bin/activate
+. .tox/py311/bin/activate
 pytest -v test/integ/test_connection.py::test_basic
 ```
 
@@ -55,17 +55,11 @@ either does the same as providing both of them.
 ## Test categories
 Chaining these categories is possible, but isn't encouraged.
 Note: running multiple categories in one `tox` run should be done like:
-`tox -e "fix_lint,py39-{,-sso},coverage"`
+`tox -e "fix_lint,py311-{,-sso},coverage"`
 
 * **pandas**: Tests specifically testing our optional dependency group "pandas".
 * **sso**: Tests specifically testing our optional dependency group "sso".
 * **extras**: Tests special cases under separate processes.
-
-Special categories:
-* **skipolddriver**: We run the newest tests on the oldest still supported Python connector to verify that they
-still work. However; some behaviors change over time and new features get added. For this reason tests tagged with
-this marker will not run with old driver version. Any tests that verify new behavior, or old tests that are changed
-to use new features should have this marker on them.
 
 ## Other test tags
 * **internal**: Tests that should only be run on our internal CI.

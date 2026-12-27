@@ -107,7 +107,6 @@ def test_ok_response_download(mock_get):
     assert response.status_code == 200
 
 
-@pytest.mark.skipolddriver
 @pytest.mark.parametrize(
     "errcode,error_class",
     [
@@ -123,21 +122,39 @@ def test_ok_response_download(mock_get):
         (555, OtherHTTPRetryableError),  # random 5xx error
     ],
 )
-def test_retryable_response_download(errcode, error_class):
+def test_retryable_response_download(errcode, error_class, caplog):
     """This test checks that responses which are deemed 'retryable' are handled correctly."""
     # retryable exceptions
+    amz_headers = {"x-amz-request-id": "test-req-id", "x-amz-id-2": "test-ext-id"}
     with mock.patch(SESSION_FROM_REQUEST_MODULE_PATH + ".get") as mock_get:
-        mock_get.return_value = create_mock_response(errcode)
+        mock_get.return_value = create_mock_response(errcode, headers=amz_headers)
 
         with mock.patch("time.sleep", return_value=None):
-            with pytest.raises(error_class) as ex:
-                _ = result_batch._download()
+            with caplog.at_level(
+                logging.WARNING, logger="snowflake.connector.result_batch"
+            ):
+                with pytest.raises(error_class) as ex:
+                    _ = result_batch._download()
             err_msg = ex.value.msg
             if isinstance(errcode, HTTPStatus):
                 assert str(errcode.value) in err_msg
             else:
                 assert str(errcode) in err_msg
         assert mock_get.call_count == MAX_DOWNLOAD_RETRY
+        batch_logs = [
+            r for r in caplog.records if r.name == "snowflake.connector.result_batch"
+        ]
+        assert (
+            sum(r.levelno == logging.WARNING for r in batch_logs)
+            == MAX_DOWNLOAD_RETRY - 1
+        )
+        assert sum(r.levelno == logging.ERROR for r in batch_logs) == 1
+        # S3 trace headers are surfaced in every retry/failure log line (SNOW-4218352)
+        assert all(
+            "S3 request id: test-req-id" in r.getMessage()
+            and "S3 extended request id: test-ext-id" in r.getMessage()
+            for r in batch_logs
+        )
 
 
 def test_unauthorized_response_download():
@@ -170,19 +187,83 @@ def test_non_200_response_download(status_code):
         assert mock_get.call_count == MAX_DOWNLOAD_RETRY
 
 
-def test_retries_until_success():
+def test_retries_until_success(caplog):
     with mock.patch(SESSION_FROM_REQUEST_MODULE_PATH + ".get") as mock_get:
         error_codes = [BAD_REQUEST, UNAUTHORIZED, 201]
+        amz_headers = {"x-amz-request-id": "test-req-id", "x-amz-id-2": "test-ext-id"}
         # There is an OK added to the list of responses so that there is a success
         # and the retry loop ends.
-        mock_responses = [create_mock_response(code) for code in error_codes + [OK]]
+        mock_responses = [
+            create_mock_response(code, headers=amz_headers)
+            for code in error_codes + [OK]
+        ]
         mock_get.side_effect = mock_responses
 
         with mock.patch("time.sleep", return_value=None):
-            res = result_batch._download()
+            with caplog.at_level(
+                logging.WARNING, logger="snowflake.connector.result_batch"
+            ):
+                res = result_batch._download()
             assert res.raw == "success"
         # call `get` once for each error and one last time when it succeeds
         assert mock_get.call_count == len(error_codes) + 1
+        batch_logs = [
+            r for r in caplog.records if r.name == "snowflake.connector.result_batch"
+        ]
+        assert sum(r.levelno == logging.WARNING for r in batch_logs) == len(error_codes)
+        assert sum(r.levelno == logging.ERROR for r in batch_logs) == 0
+        warning_logs = [r for r in batch_logs if r.levelno == logging.WARNING]
+        assert warning_logs
+        assert all("S3 request id: test-req-id" in r.getMessage() for r in warning_logs)
+
+
+def test_download_retry_log_omits_presigned_query(caplog):
+    """Transport failures must not write the chunk URL query string."""
+    from snowflake.connector.result_batch import _chunk_url_for_log
+    from snowflake.connector.vendored.requests.exceptions import ConnectionError
+
+    signed_url = (
+        "https://user:sas@acct.blob.core.windows.net:443/results/chunk-1"
+        "?sv=2024-11-04&sig=supersecretsignaturevalue&se=2099-01-01T00:00:00Z"
+    )
+    secret = "supersecretsignaturevalue"
+    assert _chunk_url_for_log(signed_url) == (
+        "acct.blob.core.windows.net:443/results/chunk-1"
+    )
+    assert _chunk_url_for_log(None) == "<unknown>"
+    assert _chunk_url_for_log("not a url") == "<unknown>"
+
+    batch = JSONResultBatch(100, None, MockRemoteChunkInfo(signed_url), [], [], True)
+    with mock.patch(SESSION_FROM_REQUEST_MODULE_PATH + ".get") as mock_get:
+        mock_get.side_effect = ConnectionError(
+            f"Max retries exceeded with url: {signed_url}"
+        )
+        with mock.patch("time.sleep", return_value=None):
+            with caplog.at_level(
+                logging.WARNING, logger="snowflake.connector.result_batch"
+            ):
+                with pytest.raises(ConnectionError):
+                    batch._download()
+    assert mock_get.call_count == MAX_DOWNLOAD_RETRY
+    retry_logs = [
+        r
+        for r in caplog.records
+        if r.name == "snowflake.connector.result_batch"
+        and r.levelno in (logging.WARNING, logging.ERROR)
+    ]
+    assert sum(r.levelno == logging.WARNING for r in retry_logs) == (
+        MAX_DOWNLOAD_RETRY - 1
+    )
+    assert sum(r.levelno == logging.ERROR for r in retry_logs) == 1
+    assert all(r.exc_info is None for r in retry_logs)
+    text = "\n".join(r.getMessage() for r in retry_logs)
+    assert secret not in text
+    assert "sig=" not in text
+    assert "sv=" not in text
+    assert "user:sas" not in text
+    assert "acct.blob.core.windows.net:443/results/chunk-1" in text
+    assert "error_type=ConnectionError" in text
+    assert "chunk-1" in text
 
 
 # ---------------------------------------------------------------------------
@@ -385,7 +466,6 @@ def _make_remote_json_batch(rowcount: int, rows: list[list]) -> tuple:
     return batch, response
 
 
-@pytest.mark.skipolddriver
 @pytest.mark.skipif(JSONResultBatch is None, reason="vendored requests unavailable")
 def test_short_remote_chunk_raises_instead_of_ending_iteration():
     """SNOW-4109042: a chunk holding fewer rows than promised must not look like EOF.
@@ -406,7 +486,6 @@ def test_short_remote_chunk_raises_instead_of_ending_iteration():
     assert "holds 2 row(s) but the server reported 3" in ex.value.msg
 
 
-@pytest.mark.skipolddriver
 @pytest.mark.skipif(JSONResultBatch is None, reason="vendored requests unavailable")
 def test_short_remote_chunk_recovers_on_redownload():
     """SNOW-4109042: a truncated first download that recovers on retry yields all rows."""
@@ -423,7 +502,6 @@ def test_short_remote_chunk_recovers_on_redownload():
     assert download.call_count == 2
 
 
-@pytest.mark.skipolddriver
 @pytest.mark.skipif(JSONResultBatch is None, reason="vendored requests unavailable")
 def test_complete_remote_chunk_iterates_without_error():
     rows = [["val1", 1], ["val2", 2]]
@@ -474,7 +552,6 @@ def _inline_arrow_batch(rowset_b64: str, first_chunk_len: int) -> ArrowResultBat
     )
 
 
-@pytest.mark.skipolddriver
 @pytest.mark.skipif(ArrowResultBatch is None, reason="connector build unavailable")
 def test_is_inline_result_incomplete_detects_empty_json_inline():
     """Detection used before GET /queries/{qid}/result recovery."""
@@ -518,7 +595,6 @@ def test_is_inline_result_incomplete_detects_empty_json_inline():
     )
 
 
-@pytest.mark.skipolddriver
 @pytest.mark.skipif(ArrowResultBatch is None, reason="connector build unavailable")
 def test_is_inline_result_incomplete_detects_empty_arrow_inline():
     from snowflake.connector.result_batch import is_inline_result_incomplete
@@ -558,7 +634,6 @@ def test_is_inline_result_incomplete_detects_empty_arrow_inline():
     )
 
 
-@pytest.mark.skipolddriver
 @pytest.mark.skipif(ArrowResultBatch is None, reason="connector build unavailable")
 @pytest.mark.parametrize("total,first_chunk_len", CHUNKS, ids=str)
 def test_empty_inline_arrow_chunk_raises(total, first_chunk_len):
@@ -578,7 +653,6 @@ def test_empty_inline_arrow_chunk_raises(total, first_chunk_len):
     assert f"holds 0 row(s) but the server reported {first_chunk_len}" in ex.value.msg
 
 
-@pytest.mark.skipolddriver
 @pytest.mark.skipif(not _have_arrow, reason="pyarrow or nanoarrow extension missing")
 def test_short_inline_arrow_chunk_raises():
     """A partially delivered inline chunk is as silent as an empty one was."""
@@ -591,7 +665,6 @@ def test_short_inline_arrow_chunk_raises():
     assert ex.value.errno == ER_INCOMPLETE_RESULT_CHUNK
 
 
-@pytest.mark.skipolddriver
 @pytest.mark.skipif(not _have_arrow, reason="pyarrow or nanoarrow extension missing")
 def test_complete_inline_arrow_chunk_iterates_without_error():
     rows = ["0", "1", "2", "3", "4"]
@@ -601,7 +674,6 @@ def test_complete_inline_arrow_chunk_iterates_without_error():
     assert list(batch.create_iter()) == [(v,) for v in rows]
 
 
-@pytest.mark.skipolddriver
 @pytest.mark.skipif(not _have_arrow, reason="pyarrow or nanoarrow extension missing")
 def test_partially_consumed_inline_arrow_chunk_does_not_raise():
     """Stopping early is normal usage; only an exhausted chunk is verified."""
@@ -627,7 +699,6 @@ def _mock_cursor_for_batches():
     return cursor
 
 
-@pytest.mark.skipolddriver
 @pytest.mark.skipif(not _have_arrow, reason="pyarrow or nanoarrow extension missing")
 def test_inline_arrow_chunk_without_declared_total_does_not_raise():
     """``data.get("total", 0)`` defaults to 0, which is not a promise of any rows.
@@ -652,7 +723,6 @@ def test_inline_arrow_chunk_without_declared_total_does_not_raise():
     assert len(list(batches[0].create_iter())) == len(rows)
 
 
-@pytest.mark.skipolddriver
 @pytest.mark.skipif(JSONResultBatch is None, reason="vendored requests unavailable")
 def test_empty_inline_json_chunk_is_self_consistent():
     """SNOW-4109042: the JSON path has no batch-level mismatch to detect.
@@ -685,7 +755,6 @@ def test_empty_inline_json_chunk_is_self_consistent():
     assert list(batches[0].create_iter()) == []
 
 
-@pytest.mark.skipolddriver
 def test_create_batches_does_not_log_chunk_header_values(caplog):
     """SNOW-3675590: chunk header *values* can be secrets (e.g. the SSE-C
     customer key), so create_batches_from_response must log only header names.
@@ -756,7 +825,6 @@ def test_describe_value_hides_secrets_in_response_dict():
     assert "X-Amz-Signature" not in result
 
 
-@pytest.mark.skipolddriver
 def test_create_batches_error_logs_shape_not_raw_response(caplog):
     """SNOW-3675590: the malformed-response ERROR must log the structural shape
     rather than the response object — and it fires at ERROR level regardless of
@@ -785,7 +853,6 @@ def test_create_batches_error_logs_shape_not_raw_response(caplog):
     assert secret_url not in logged
 
 
-@pytest.mark.skipolddriver
 def test_create_batches_does_not_log_qrmk_value(caplog):
     """SNOW-3675590: the bare-qrmk (no chunkHeaders) path must not log the key.
 
@@ -833,7 +900,6 @@ def test_create_batches_does_not_log_qrmk_value(caplog):
     assert "MaskedMessageData" not in logged
 
 
-@pytest.mark.skipolddriver
 def test_qrmk_branch_does_not_log_qrmk_value_e2e(
     caplog,
     wiremock_generic_mappings_dir,

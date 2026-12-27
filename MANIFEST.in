@@ -25,10 +25,11 @@ exclude mypy.ini
 exclude .clang-format
 exclude .wiremock/*
 
+prune .claude
+prune .cursor
 prune ci
 prune benchmark
 prune test
-prune tested_requirements
 prune src/snowflake/connector/nanoarrow_cpp/scripts
 prune __pycache__
 prune samples

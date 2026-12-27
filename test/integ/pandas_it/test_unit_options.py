@@ -61,16 +61,16 @@ def test_pandas_option_reporting(caplog):
 )
 def test_import_reports_missing_pyarrow_separately():
     """pandas alone is not enough; a missing pyarrow must be named in the result."""
-    real_import_module = __import__("importlib").import_module
+    real_find_spec = __import__("importlib").util.find_spec
 
-    def fake_import_module(name, *args, **kwargs):
+    def fake_find_spec(name, *args, **kwargs):
         if name == "pyarrow":
-            raise ImportError("simulated missing pyarrow")
-        return real_import_module(name, *args, **kwargs)
+            return None
+        return real_find_spec(name, *args, **kwargs)
 
     with mock.patch(
-        "snowflake.connector.options.importlib.import_module",
-        side_effect=fake_import_module,
+        "snowflake.connector.options.importlib.util.find_spec",
+        side_effect=fake_find_spec,
     ):
         pandas, pyarrow, installed_pandas = _import_or_missing_pandas_option()
 

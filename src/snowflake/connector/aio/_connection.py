@@ -321,6 +321,7 @@ class SnowflakeConnection(SnowflakeConnectionSync):
                     self.host,
                     self.user,
                     self._session_parameters,
+                    role=self._role or "",
                 )
                 # Depending on whether self._rest.id_token is available we do different
                 #  auth_instance
@@ -393,6 +394,7 @@ class SnowflakeConnection(SnowflakeConnectionSync):
                     refresh_token_enabled=self._oauth_enable_refresh_tokens,
                     external_browser_timeout=self._external_browser_timeout,
                     enable_single_use_refresh_tokens=self._oauth_enable_single_use_refresh_tokens,
+                    role=self._role or "",
                 )
             elif self._authenticator == OAUTH_CLIENT_CREDENTIALS:
                 if self._role and (self._oauth_scope == ""):
@@ -426,6 +428,7 @@ class SnowflakeConnection(SnowflakeConnectionSync):
                         self.host,
                         self.user,
                         self._session_parameters,
+                        role="",
                     )
                 self.auth_class = AuthByUsrPwdMfa(
                     password=self._password,
@@ -659,6 +662,7 @@ class SnowflakeConnection(SnowflakeConnectionSync):
         self._rest = None
         for name, (value, _) in DEFAULT_CONFIGURATION.items():
             setattr(self, f"_{name}", value)
+        self._ocsp_explicit: frozenset[str] = frozenset()
 
         self._heartbeat_task = None
         is_kwargs_empty = not connection_init_kwargs
@@ -675,6 +679,7 @@ class SnowflakeConnection(SnowflakeConnectionSync):
                 DeprecationWarning,
                 stacklevel=2,
             )
+            self._insecure_mode = connection_init_kwargs["insecure_mode"]
 
             if (
                 "disable_ocsp_checks" in connection_init_kwargs
